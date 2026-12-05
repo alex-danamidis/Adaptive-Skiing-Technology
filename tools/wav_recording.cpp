@@ -1,0 +1,186 @@
+#include "wav_recording.h"
+#include "microphone.h"
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <fstream>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+#include "third_party/miniaudio/miniaudio.h"
+
+namespace {
+namespace fs = std::filesystem;
+using namespace std::chrono_literals;
+
+constexpr unsigned kSampleRate = kMicrophoneSampleRate;
+constexpr unsigned kChannelCount = 1;
+constexpr unsigned kBytesPerFrame = sizeof(std::int16_t) * kChannelCount;
+constexpr auto kFixedFrameDeliveryGrace = 1s;
+constexpr auto kRecorderSliceSamples = kSampleRate / 4;
+
+bool audioFailure(std::string& error, const char* operation, ma_result result) {
+    error = std::string(operation) + ": " + ma_result_description(result);
+    return false;
+}
+
+bool captureFrames(std::vector<std::int16_t>& samples, std::chrono::milliseconds duration,
+                   std::string& error) {
+    MicrophoneCapture capture(kRecorderSliceSamples);
+    if (!capture.start(error)) {
+        return false;
+    }
+
+    // Give the device extra time to deliver the exact requested frame count.
+    const auto deadline = std::chrono::steady_clock::now() + duration + kFixedFrameDeliveryGrace;
+    std::size_t captured = 0;
+    for (;;) {
+        const auto read = capture.readAvailable(samples.data() + captured, samples.size() - captured);
+        if (read.status != CaptureReadStatus::Ready && read.status != CaptureReadStatus::Pending) {
+            error = captureReadError(read.status);
+            return false;
+        }
+        captured += read.samples;
+        if (captured == samples.size()) {
+            // Reject faults observed at shutdown before the completed buffer can become a WAV.
+            return capture.stop(error);
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            error = "Timed out before receiving all microphone frames.";
+            return false;
+        }
+        std::this_thread::sleep_until(std::min(deadline, std::chrono::steady_clock::now() + 5ms));
+    }
+}
+
+// Decode a two- or four-byte WAV field independently of host byte order and alignment.
+std::uint32_t readLittleEndian(const unsigned char* bytes, unsigned count) {
+    std::uint32_t value = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        value |= static_cast<std::uint32_t>(bytes[i]) << (8 * i);
+    }
+    return value;
+}
+
+// Check the finalized PCM header and file size against the inference loader's fixed 44-byte layout.
+bool hasExpectedWavLayout(const fs::path& path, std::uint32_t payloadSize) {
+    std::array<unsigned char, 44> header;
+    std::ifstream file(path, std::ios::binary);
+    if (!file.read(reinterpret_cast<char*>(header.data()), header.size())) {
+        return false;
+    }
+
+    std::error_code ec;
+    const auto fileSize = fs::file_size(path, ec);
+    const auto* bytes = header.data();
+    return !ec && fileSize == header.size() + payloadSize &&
+           std::memcmp(bytes, "RIFF", 4) == 0 && readLittleEndian(bytes + 4, 4) == fileSize - 8 &&
+           std::memcmp(bytes + 8, "WAVEfmt ", 8) == 0 && readLittleEndian(bytes + 16, 4) == 16 &&
+           readLittleEndian(bytes + 20, 2) == 1 && readLittleEndian(bytes + 22, 2) == kChannelCount &&
+           readLittleEndian(bytes + 24, 4) == kSampleRate &&
+           readLittleEndian(bytes + 28, 4) == kSampleRate * kBytesPerFrame &&
+           readLittleEndian(bytes + 32, 2) == kBytesPerFrame && readLittleEndian(bytes + 34, 2) == 16 &&
+           std::memcmp(bytes + 36, "data", 4) == 0 && readLittleEndian(bytes + 40, 4) == payloadSize;
+}
+
+bool encodeWav(const fs::path& path, const std::vector<std::int16_t>& samples, std::string& error) {
+    const auto config = ma_encoder_config_init(ma_encoding_format_wav, ma_format_s16,
+                                               kChannelCount, kSampleRate);
+    ma_encoder encoder;
+#ifdef _WIN32
+    auto result = ma_encoder_init_file_w(path.c_str(), &config, &encoder);
+#else
+    auto result = ma_encoder_init_file(path.c_str(), &config, &encoder);
+#endif
+    if (result != MA_SUCCESS) {
+        return audioFailure(error, "Could not open the temporary WAV", result);
+    }
+
+    ma_uint64 framesWritten = 0;
+    result = ma_encoder_write_pcm_frames(&encoder, samples.data(), samples.size(), &framesWritten);
+    // Finalization patches the WAV sizes without returning a status, so verify the file afterward.
+    ma_encoder_uninit(&encoder);
+    if (result != MA_SUCCESS) {
+        return audioFailure(error, "Could not write the WAV audio", result);
+    }
+    if (framesWritten != samples.size() || !hasExpectedWavLayout(path, samples.size() * kBytesPerFrame)) {
+        error = "The finalized WAV is incomplete or has an unexpected format.";
+        return false;
+    }
+    return true;
+}
+
+struct TemporaryWav {
+    fs::path directory;
+    fs::path file;
+
+    ~TemporaryWav() {
+        std::error_code ignored;
+        fs::remove(file, ignored);
+        fs::remove(directory, ignored);
+    }
+};
+
+bool publishWav(const fs::path& temporaryPath, const fs::path& outputPath, std::string& error) {
+    // Both operations publish the finished file without replacing an existing directory entry.
+#ifdef _WIN32
+    if (MoveFileW(temporaryPath.c_str(), outputPath.c_str())) {
+        return true;
+    }
+    const std::error_code ec(static_cast<int>(GetLastError()), std::system_category());
+#else
+    std::error_code ec;
+    fs::create_hard_link(temporaryPath, outputPath, ec);
+    if (!ec) {
+        return true;
+    }
+#endif
+    error = "Could not publish the WAV: " + ec.message();
+    return false;
+}
+
+} // namespace
+
+bool recordMicrophoneToWav(const fs::path& outputPath, std::chrono::milliseconds duration,
+                          std::string& error) {
+    error.clear();
+    if (duration < kMinRecordingDuration || duration > kMaxRecordingDuration) {
+        error = "Recording duration must be between 1 and 10000 milliseconds.";
+        return false;
+    }
+    if (!outputPath.has_filename()) {
+        error = "An output filename is required.";
+        return false;
+    }
+
+    std::error_code ec;
+    const auto outputStatus = fs::symlink_status(outputPath, ec);
+    if (outputStatus.type() != fs::file_type::not_found) {
+        error = ec ? "Could not check the output path: " + ec.message() : "The output path already exists.";
+        return false;
+    }
+
+    auto temporaryDirectory = outputPath;
+    temporaryDirectory += ".ast-recording";
+    auto temporaryFile = temporaryDirectory / "audio.wav";
+    if (!fs::create_directory(temporaryDirectory, ec)) {
+        error = ec ? "Could not create the temporary WAV directory: " + ec.message()
+                   : "The temporary WAV directory already exists.";
+        return false;
+    }
+    const TemporaryWav temporary{std::move(temporaryDirectory), std::move(temporaryFile)};
+
+    const auto frameCount = static_cast<std::size_t>(duration.count()) * kSampleRate / 1000;
+    std::vector<std::int16_t> samples(frameCount * kChannelCount);
+    return captureFrames(samples, duration, error) && encodeWav(temporary.file, samples, error) &&
+           publishWav(temporary.file, outputPath, error);
+}

@@ -6,12 +6,9 @@ CXX ?= g++
 NAME = app
 BUILD_PATH = ./build
 
-# Location of main.cpp (must use C++ compiler for main)
-CXXSOURCES = main.cpp commands.cpp haptic_link.cpp
+HOST_SOURCES = $(addprefix host/,main.cpp commands.cpp haptic_link.cpp keyboard_input.cpp microphone.cpp audio_filter.cpp audio_inference.cpp)
 
-# Search path for header files (current directory)
-CFLAGS += -I.
-CFLAGS += -IEdgeImpulse-AI-Model
+CFLAGS += -I. -Ihost -Itools -IEdgeImpulse-AI-Model
 
 # C and C++ Compiler flags
 CFLAGS += -Wall						# Include all warnings
@@ -83,59 +80,128 @@ ifeq (${CMSIS_NN}, 1)
 				$(wildcard EdgeImpulse-AI-Model/edge-impulse-sdk/CMSIS/NN/Source/SVDFunctions/*.c)
 endif
 
-# Generate names for the output object files (*.o)
-COBJECTS := $(patsubst %.c,%.o,$(CSOURCES))
-CXXOBJECTS := $(patsubst %.cpp,%.o,$(CXXSOURCES))
-CCOBJECTS := $(patsubst %.cc,%.o,$(CCSOURCES))
+# Mirror source paths under BUILD_PATH, keeping the source extension to avoid object-name collisions.
+OBJECT_PATH = $(BUILD_PATH)/obj
+objects = $(addprefix $(OBJECT_PATH)/,$(addsuffix .o,$(1)))
 
-# Default rule
-.PHONY: all
-all: app
+MODEL_OBJECTS := $(call objects,$(CSOURCES) $(CXXSOURCES) $(CCSOURCES))
+HOST_OBJECTS := $(call objects,$(HOST_SOURCES))
+RECORDER_OBJECTS := $(call objects,tools/record_mic.cpp tools/wav_recording.cpp host/microphone.cpp)
+REPLAY_OBJECTS := $(call objects,tools/replay_audio.cpp host/audio_inference.cpp host/microphone.cpp)
+TEST_SOURCES := tests/test_audio_inference.cpp tests/test_microphone_stream.cpp tests/test_commands.cpp tests/test_haptics.cpp
+TEST_OBJECTS := $(call objects,$(TEST_SOURCES))
 
-# Compile library source code into object files
-$(COBJECTS) : %.o : %.c
-$(CXXOBJECTS) : %.o : %.cpp
-$(CCOBJECTS) : %.o : %.cc
-%.o: %.c
-	$(CC) $(CFLAGS) -c $^ -o $@
-%.o: %.cc
-	$(CXX) $(CFLAGS) $(CXXFLAGS) -c $^ -o $@
-%.o: %.cpp
-	$(CXX) $(CFLAGS) $(CXXFLAGS) -c $^ -o $@
+# These unit tests also compile their implementation files with assertions enabled.
+COMMANDS_TEST_SUPPORT := $(OBJECT_PATH)/tests/commands.cpp.o
+HAPTICS_TEST_SUPPORT := $(OBJECT_PATH)/tests/haptic_link.cpp.o
+OBJECTS := $(sort $(MODEL_OBJECTS) $(HOST_OBJECTS) $(RECORDER_OBJECTS) $(REPLAY_OBJECTS) $(TEST_OBJECTS) $(COMMANDS_TEST_SUPPORT) $(HAPTICS_TEST_SUPPORT))
+DEPENDENCIES := $(OBJECTS:.o=.d)
+DIRECTORIES := $(sort $(BUILD_PATH) $(patsubst %/,%,$(dir $(OBJECTS))))
 
-# Build target (must use C++ compiler)
-.PHONY: app
-app: $(COBJECTS) $(CXXOBJECTS) $(CCOBJECTS)
-ifeq ($(OS), Windows_NT) # if on windows, use a response file to avoid command line length limit
-	if not exist build mkdir build
-	$(file >link_objects.rsp,$(COBJECTS) $(CXXOBJECTS) $(CCOBJECTS))
-	$(CXX) @link_objects.rsp -o $(BUILD_PATH)/$(NAME) $(LDFLAGS)
-else
-	mkdir -p $(BUILD_PATH)
-	$(CXX) $(COBJECTS) $(CXXOBJECTS) $(CCOBJECTS) -o $(BUILD_PATH)/$(NAME) $(LDFLAGS)
+ifeq ($(OS), Windows_NT)
+EXE_EXT := .exe
+else ifeq ($(shell uname -s), Linux)
+RECORDER_FLAGS := -pthread
+RECORDER_LIBS := -ldl -lm
 endif
 
-# Run command unit tests
-.PHONY: test_commands
-test_commands:
-	$(CXX) $(CFLAGS) $(CXXFLAGS) -UNDEBUG tests/test_commands.cpp commands.cpp -o $(BUILD_PATH)/test_commands.exe
-	$(BUILD_PATH)/test_commands.exe
+APP := $(BUILD_PATH)/$(NAME)$(EXE_EXT)
+RECORDER := $(BUILD_PATH)/record_mic$(EXE_EXT)
+REPLAY := $(BUILD_PATH)/replay_audio$(EXE_EXT)
+AUDIO_TEST := $(BUILD_PATH)/test_audio_inference$(EXE_EXT)
+MICROPHONE_TEST := $(BUILD_PATH)/test_microphone_stream$(EXE_EXT)
+COMMANDS_TEST := $(BUILD_PATH)/test_commands.exe
+HAPTICS_TEST := $(BUILD_PATH)/test_haptics.exe
+EXECUTABLES := $(APP) $(RECORDER) $(REPLAY) $(AUDIO_TEST) $(MICROPHONE_TEST) $(COMMANDS_TEST) $(HAPTICS_TEST)
+MODEL_EXECUTABLES := $(APP) $(REPLAY) $(AUDIO_TEST) $(MICROPHONE_TEST)
 
-# Run haptic link unit tests
-.PHONY: test_haptics
-test_haptics:
-	$(CXX) $(CFLAGS) $(CXXFLAGS) -UNDEBUG tests/test_haptics.cpp haptic_link.cpp -o $(BUILD_PATH)/test_haptics.exe
-	$(BUILD_PATH)/test_haptics.exe
+.DEFAULT_GOAL := all
+.PHONY: all app record_mic replay_audio test_audio_inference test_microphone_stream test_commands test_haptics clean
 
-# Remove compiled object files
-.PHONY: clean
+all: app
+app: $(APP)
+record_mic: $(RECORDER)
+replay_audio: $(REPLAY)
+
+test_audio_inference: $(AUDIO_TEST)
+	$(AUDIO_TEST)
+
+test_microphone_stream: $(MICROPHONE_TEST)
+	$(MICROPHONE_TEST)
+
+test_commands: $(COMMANDS_TEST)
+	$(COMMANDS_TEST)
+
+test_haptics: $(HAPTICS_TEST)
+	$(HAPTICS_TEST)
+
+# Order-only prerequisites let parallel builds share directories without forcing rebuilds.
+.SECONDEXPANSION:
+$(DIRECTORIES):
+ifeq ($(OS), Windows_NT)
+	@if not exist "$(subst /,\,$@)\." (mkdir "$(subst /,\,$@)" 2>nul & if not exist "$(subst /,\,$@)\." exit /b 1 & exit /b 0)
+else
+	@mkdir -p "$@"
+endif
+
+DEPFLAGS = -MMD -MP -MF "$(@:.o=.d)"
+CXX_COMPILE_FLAGS = $(CFLAGS) $(CXXFLAGS)
+
+$(RECORDER_OBJECTS): private CXX_COMPILE_FLAGS = $(CXXFLAGS) -I. -Ihost -Itools -Wall -g -Os $(RECORDER_FLAGS)
+$(TEST_OBJECTS) $(COMMANDS_TEST_SUPPORT) $(HAPTICS_TEST_SUPPORT): private CXX_COMPILE_FLAGS += -UNDEBUG
+$(call objects,tests/test_microphone_stream.cpp): private CXX_COMPILE_FLAGS += $(RECORDER_FLAGS)
+
+$(OBJECT_PATH)/%.c.o: %.c | $$(@D)
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c "$<" -o "$@"
+
+$(OBJECT_PATH)/%.cc.o: %.cc | $$(@D)
+	$(CXX) $(CXX_COMPILE_FLAGS) $(DEPFLAGS) -c "$<" -o "$@"
+
+$(OBJECT_PATH)/%.cpp.o: %.cpp | $$(@D)
+	$(CXX) $(CXX_COMPILE_FLAGS) $(DEPFLAGS) -c "$<" -o "$@"
+
+$(COMMANDS_TEST_SUPPORT): host/commands.cpp | $$(@D)
+	$(CXX) $(CXX_COMPILE_FLAGS) $(DEPFLAGS) -c "$<" -o "$@"
+
+$(HAPTICS_TEST_SUPPORT): host/haptic_link.cpp | $$(@D)
+	$(CXX) $(CXX_COMPILE_FLAGS) $(DEPFLAGS) -c "$<" -o "$@"
+
+$(APP): $(HOST_OBJECTS) $(MODEL_OBJECTS)
+$(RECORDER): $(RECORDER_OBJECTS)
+$(REPLAY): $(REPLAY_OBJECTS) $(MODEL_OBJECTS)
+$(AUDIO_TEST): $(call objects,tests/test_audio_inference.cpp) $(MODEL_OBJECTS)
+# This test includes the app and microphone implementation and links its own device stubs.
+$(MICROPHONE_TEST): $(call objects,tests/test_microphone_stream.cpp tools/wav_recording.cpp host/audio_filter.cpp host/audio_inference.cpp host/keyboard_input.cpp host/commands.cpp host/haptic_link.cpp) $(MODEL_OBJECTS)
+$(COMMANDS_TEST): $(call objects,tests/test_commands.cpp) $(COMMANDS_TEST_SUPPORT)
+$(HAPTICS_TEST): $(call objects,tests/test_haptics.cpp) $(HAPTICS_TEST_SUPPORT)
+
+$(APP) $(REPLAY) $(MICROPHONE_TEST): private AUDIO_LINK_FLAGS = $(RECORDER_FLAGS) $(RECORDER_LIBS)
+
+$(MODEL_EXECUTABLES): | $(BUILD_PATH)
+ifeq ($(OS), Windows_NT)
+	$(file >$@.rsp,$^)
+	$(CXX) @"$@.rsp" -o "$@" $(LDFLAGS) $(AUDIO_LINK_FLAGS)
+RESPONSE_FILES := $(addsuffix .rsp,$(MODEL_EXECUTABLES))
+else
+	$(CXX) $^ -o "$@" $(LDFLAGS) $(AUDIO_LINK_FLAGS)
+endif
+
+$(RECORDER): | $(BUILD_PATH)
+	$(CXX) $(RECORDER_FLAGS) $^ -o "$@" $(RECORDER_LIBS)
+
+$(COMMANDS_TEST) $(HAPTICS_TEST): | $(BUILD_PATH)
+	$(CXX) $(CFLAGS) $(CXXFLAGS) -UNDEBUG $^ -o "$@"
+
+# Remove only known outputs. A manifest keeps the Windows command below cmd.exe's length limit.
 clean:
 ifeq ($(OS), Windows_NT)
-	del /Q $(subst /,\,$(patsubst %.c,%.o,$(CSOURCES))) >nul 2>&1 || exit 0
-	del /Q $(subst /,\,$(patsubst %.cpp,%.o,$(CXXSOURCES))) >nul 2>&1 || exit 0
-	del /Q $(subst /,\,$(patsubst %.cc,%.o,$(CCSOURCES))) >nul 2>&1 || exit 0
+	$(if $(wildcard $(BUILD_PATH)/.),$(file >$(BUILD_PATH)/clean_outputs.rsp)$(foreach output,$(OBJECTS) $(DEPENDENCIES) $(EXECUTABLES) $(RESPONSE_FILES),$(file >>$(BUILD_PATH)/clean_outputs.rsp,$(subst /,\,$(output)))))
+	@if exist "$(subst /,\,$(BUILD_PATH)/clean_outputs.rsp)" for /F "usebackq delims=" %%F in ("$(subst /,\,$(BUILD_PATH)/clean_outputs.rsp)") do @if exist "%%F" (del /Q "%%F" & if exist "%%F" exit /b 1)
+	@if exist "$(subst /,\,$(BUILD_PATH)/clean_outputs.rsp)" del /Q "$(subst /,\,$(BUILD_PATH)/clean_outputs.rsp)"
 else
-	rm -f $(COBJECTS)
-	rm -f $(CCOBJECTS)
-	rm -f $(CXXOBJECTS)
+	rm -f $(OBJECTS)
+	rm -f $(DEPENDENCIES)
+	rm -f $(EXECUTABLES)
 endif
+
+-include $(DEPENDENCIES)

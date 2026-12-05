@@ -1,5 +1,6 @@
 # Compiled files
 *.o
+*.d
 *.exe
 
 # Build directories
