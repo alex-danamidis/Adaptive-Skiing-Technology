@@ -135,6 +135,53 @@ else
 endif
 	$(CXX) $(CXXFLAGS) -I. -Wall -g -Os $(RECORDER_FLAGS) $(filter %.cpp,$^) -o $@ $(RECORDER_LIBS)
 
+# Standalone offline inference tools share the host app's model objects.
+MODEL_OBJECTS := $(filter EdgeImpulse-AI-Model/%,$(COBJECTS) $(CXXOBJECTS) $(CCOBJECTS))
+REPLAY := $(BUILD_PATH)/replay_audio
+AUDIO_TEST := $(BUILD_PATH)/test_audio_inference
+ifeq ($(OS), Windows_NT)
+REPLAY := $(REPLAY).exe
+AUDIO_TEST := $(AUDIO_TEST).exe
+endif
+
+.PHONY: replay_audio test_audio_inference
+replay_audio: $(REPLAY)
+
+test_audio_inference: $(AUDIO_TEST)
+	$(AUDIO_TEST)
+
+audio_inference.o: audio_inference.cpp audio_inference.h
+	$(CXX) $(CFLAGS) $(CXXFLAGS) -c $< -o $@
+
+tools/replay_audio.o: tools/replay_audio.cpp audio_inference.h third_party/miniaudio/miniaudio.h
+	$(CXX) $(CFLAGS) $(CXXFLAGS) -c $< -o $@
+
+microphone.o: microphone.cpp microphone.h third_party/miniaudio/miniaudio.h
+	$(CXX) $(CXXFLAGS) -I. -Wall -g -Os $(RECORDER_FLAGS) -c $< -o $@
+
+tests/test_audio_inference.o: tests/test_audio_inference.cpp audio_inference.cpp audio_inference.h
+	$(CXX) $(CFLAGS) $(CXXFLAGS) -UNDEBUG -c $< -o $@
+
+$(REPLAY): tools/replay_audio.o audio_inference.o microphone.o $(MODEL_OBJECTS)
+ifeq ($(OS), Windows_NT)
+	if not exist "$(BUILD_PATH)" mkdir "$(BUILD_PATH)"
+	$(file >replay_link_objects.rsp,$^)
+	$(CXX) @replay_link_objects.rsp -o $@ $(LDFLAGS) $(RECORDER_LIBS)
+else
+	mkdir -p "$(BUILD_PATH)"
+	$(CXX) $^ -o $@ $(LDFLAGS) $(RECORDER_FLAGS) $(RECORDER_LIBS)
+endif
+
+$(AUDIO_TEST): tests/test_audio_inference.o $(MODEL_OBJECTS)
+ifeq ($(OS), Windows_NT)
+	if not exist "$(BUILD_PATH)" mkdir "$(BUILD_PATH)"
+	$(file >audio_test_link_objects.rsp,$^)
+	$(CXX) @audio_test_link_objects.rsp -o $@ $(LDFLAGS)
+else
+	mkdir -p "$(BUILD_PATH)"
+	$(CXX) $^ -o $@ $(LDFLAGS)
+endif
+
 # Run command unit tests
 .PHONY: test_commands
 test_commands:
@@ -155,9 +202,12 @@ ifeq ($(OS), Windows_NT)
 	del /Q $(subst /,\,$(patsubst %.cpp,%.o,$(CXXSOURCES))) >nul 2>&1 || exit 0
 	del /Q $(subst /,\,$(patsubst %.cc,%.o,$(CCSOURCES))) >nul 2>&1 || exit 0
 	del /Q "$(subst /,\,$(RECORDER))" >nul 2>&1 || exit 0
+	del /Q audio_inference.o microphone.o tools\replay_audio.o tests\test_audio_inference.o replay_link_objects.rsp audio_test_link_objects.rsp >nul 2>&1 || exit 0
+	del /Q "$(subst /,\,$(REPLAY))" "$(subst /,\,$(AUDIO_TEST))" >nul 2>&1 || exit 0
 else
 	rm -f $(COBJECTS)
 	rm -f $(CCOBJECTS)
 	rm -f $(CXXOBJECTS)
 	rm -f "$(RECORDER)"
+	rm -f audio_inference.o microphone.o tools/replay_audio.o tests/test_audio_inference.o "$(REPLAY)" "$(AUDIO_TEST)"
 endif

@@ -44,3 +44,17 @@ Interactive recording defaults to a 3,000 ms limit. At the limit, it stops and s
 
 Tap Space and allow a quiet period between taps. On Windows the recorder uses the system repeat delay plus a margin, with a 600 ms minimum and a fallback of about 1.1 seconds. Some terminals synthesize key releases, so every Space key-down extends the quiet period. On macOS and Linux the quiet period is 600 ms, including after each attempt. Quick taps may be ignored and a held key can still toggle if its repeat delay exceeds the quiet period, for example in a remote terminal. Use a recording limit comfortably above the quiet period if you want to stop manually. Q and Ctrl+C can cancel active capture regardless of the Space quiet period. Input pressed during device setup or WAV finalization is handled when those operations return.
 
+## Qualify continuous inference offline
+
+```sh
+make replay_audio test_audio_inference
+./build/replay_audio --lead-ms 125 --gap-ms 250 --tail-ms 1000 testWavs/leftSampleTrained.wav testWavs/goSampleTrained.wav
+./build/replay_audio --lead-ms 3000
+```
+
+Use `mingw32-make` and `./build/replay_audio.exe` on Windows. WAVs must decode natively to 16 kHz, mono, signed 16-bit PCM. The tool concatenates them in argument order and inserts the requested silence. A final partial slice is excluded. The output includes both native continuous predictions and overlapping full-window predictions, aligned by window-end sample. Redirect stdout to a CSV file to keep per-window labels, scores, and timing. Clip offsets and wall-time summaries go to stderr. The summary covers prediction calls, with warm-up calls reported separately in the CSV.
+
+The first three native slices are warm-up. Compare the label sequences and command confidence at the existing 75% threshold, including repeated predictions across adjacent windows. A mismatch between the two paths warrants listening to the input and testing other slice offsets. Matching confidence scores are unnecessary.
+
+For fresh recordings, use `record_mic` to capture one WAV with several different commands, one with the same direction spoken at different intervals, and one with quiet, ambient sound, and unrelated speech. Leave about a second of room sound before the first utterance and after the last. Note the intended utterance times and replay each WAV individually with `replay_audio <recording.wav>`.
+
