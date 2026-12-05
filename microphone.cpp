@@ -29,6 +29,9 @@ using namespace std::chrono_literals;
 constexpr unsigned kSampleRate = 16000;
 constexpr unsigned kChannelCount = 1;
 constexpr unsigned kBytesPerFrame = sizeof(std::int16_t) * kChannelCount;
+constexpr auto kFixedFrameDeliveryGrace = 1s;
+
+enum class CaptureEnd { Complete, AtLimit, Discarded, Failed };
 
 struct CaptureBuffer {
     std::vector<std::int16_t>& samples;
@@ -55,9 +58,8 @@ bool audioFailure(std::string& error, const char* operation, ma_result result) {
 }
 
 // Fill the caller's buffer from the default microphone and release the device before returning.
-// Buffer capacity sets the frame target. The duration plus grace period sets the wait deadline.
-bool captureFrames(std::vector<std::int16_t>& samples, std::chrono::milliseconds duration,
-                   std::string& error) {
+CaptureEnd captureFrames(std::vector<std::int16_t>& samples, std::chrono::milliseconds duration,
+                         const std::function<RecordingAction()>& control, std::string& error) {
     CaptureBuffer buffer{samples};
     auto config = ma_device_config_init(ma_device_type_capture);
     config.capture.format = ma_format_s16;
@@ -69,34 +71,63 @@ bool captureFrames(std::vector<std::int16_t>& samples, std::chrono::milliseconds
     ma_device device;
     auto result = ma_device_init(nullptr, &config, &device);
     if (result != MA_SUCCESS) {
-        return audioFailure(error, "Could not open the default microphone", result);
+        audioFailure(error, "Could not open the default microphone", result);
+        return CaptureEnd::Failed;
     }
     // Uninitialization stops the device and quiesces its callback before buffer destruction.
-    const std::unique_ptr<ma_device, decltype(&ma_device_uninit)> deviceHandle(
+    std::unique_ptr<ma_device, decltype(&ma_device_uninit)> deviceHandle(
         &device, ma_device_uninit);
     result = ma_device_start(&device);
     if (result != MA_SUCCESS) {
-        return audioFailure(error, "Could not start microphone capture", result);
+        audioFailure(error, "Could not start microphone capture", result);
+        return CaptureEnd::Failed;
     }
 
-    const auto deadline = std::chrono::steady_clock::now() + duration + 1s;
-    while (buffer.frameCount.load(std::memory_order_acquire) < samples.size()) {
+    // Fixed mode waits for the requested frames. Controlled capture has a strict limit.
+    const auto deadline = std::chrono::steady_clock::now() + duration +
+                          (control ? 0s : kFixedFrameDeliveryGrace);
+    bool atLimit = false;
+    for (;;) {
+        // Observe discard before the frame cap or deadline so cancellation wins this poll.
+        const auto action = control ? control() : RecordingAction::Continue;
+        if (action == RecordingAction::Discard) {
+            return CaptureEnd::Discarded;
+        }
+        const bool full = buffer.frameCount.load(std::memory_order_acquire) == samples.size();
+        if (full && !control) {
+            break;
+        }
         if (!ma_device_is_started(&device)) {
             error = "The microphone stopped before the recording was complete.";
-            return false;
+            return CaptureEnd::Failed;
         }
-        if (std::chrono::steady_clock::now() >= deadline) {
-            error = "Timed out before receiving all microphone frames.";
-            return false;
+        if (full || std::chrono::steady_clock::now() >= deadline) {
+            if (!control) {
+                error = "Timed out before receiving all microphone frames.";
+                return CaptureEnd::Failed;
+            }
+            atLimit = true;
+            break;
         }
-        std::this_thread::sleep_for(5ms);
+        if (action == RecordingAction::Save) {
+            break;
+        }
+        std::this_thread::sleep_until(std::min(deadline, std::chrono::steady_clock::now() + 5ms));
     }
 
     result = ma_device_stop(&device);
     if (result != MA_SUCCESS) {
-        return audioFailure(error, "Could not stop microphone capture", result);
+        audioFailure(error, "Could not stop microphone capture", result);
+        return CaptureEnd::Failed;
     }
-    return true;
+    // Release the device before shrinking the buffer the callback borrows.
+    deviceHandle.reset();
+    samples.resize(buffer.frameCount.load(std::memory_order_acquire) * kChannelCount);
+    if (samples.empty()) {
+        error = "No audio frames were captured.";
+        return CaptureEnd::Failed;
+    }
+    return atLimit ? CaptureEnd::AtLimit : CaptureEnd::Complete;
 }
 
 // Decode a two- or four-byte WAV field independently of host byte order and alignment.
@@ -185,25 +216,24 @@ bool publishWav(const fs::path& temporaryPath, const fs::path& outputPath, std::
     error = "Could not publish the WAV: " + ec.message();
     return false;
 }
-} // namespace
 
-bool recordMicrophoneToWav(const fs::path& outputPath, std::chrono::milliseconds duration,
-                           std::string& error) {
+RecordingResult recordToWav(const fs::path& outputPath, std::chrono::milliseconds duration,
+                            const std::function<RecordingAction()>& control, std::string& error) {
     error.clear();
     if (duration < kMinRecordingDuration || duration > kMaxRecordingDuration) {
         error = "Recording duration must be between 1 and 10000 milliseconds.";
-        return false;
+        return RecordingResult::Failed;
     }
     if (!outputPath.has_filename()) {
         error = "An output filename is required.";
-        return false;
+        return RecordingResult::Failed;
     }
 
     std::error_code ec;
     const auto outputStatus = fs::symlink_status(outputPath, ec);
     if (outputStatus.type() != fs::file_type::not_found) {
         error = ec ? "Could not check the output path: " + ec.message() : "The output path already exists.";
-        return false;
+        return RecordingResult::Failed;
     }
 
     auto temporaryDirectory = outputPath;
@@ -212,12 +242,41 @@ bool recordMicrophoneToWav(const fs::path& outputPath, std::chrono::milliseconds
     if (!fs::create_directory(temporaryDirectory, ec)) {
         error = ec ? "Could not create the temporary WAV directory: " + ec.message()
                    : "The temporary WAV directory already exists.";
-        return false;
+        return RecordingResult::Failed;
     }
     const TemporaryWav temporary{std::move(temporaryDirectory), std::move(temporaryFile)};
 
     const auto frameCount = static_cast<std::size_t>(duration.count()) * kSampleRate / 1000;
     std::vector<std::int16_t> samples(frameCount * kChannelCount);
-    return captureFrames(samples, duration, error) && encodeWav(temporary.file, samples, error) &&
-           publishWav(temporary.file, outputPath, error);
+    const auto end = captureFrames(samples, duration, control, error);
+    switch (end) {
+        case CaptureEnd::Discarded:
+            return RecordingResult::Discarded;
+        case CaptureEnd::Failed:
+            return RecordingResult::Failed;
+        case CaptureEnd::Complete:
+        case CaptureEnd::AtLimit:
+            if (encodeWav(temporary.file, samples, error) && publishWav(temporary.file, outputPath, error)) {
+                return end == CaptureEnd::AtLimit ? RecordingResult::SavedAtLimit : RecordingResult::Saved;
+            }
+            return RecordingResult::Failed;
+    }
+    return RecordingResult::Failed;
+}
+} // namespace
+
+bool recordMicrophoneToWav(const fs::path& outputPath, std::chrono::milliseconds duration,
+                          std::string& error) {
+    return recordToWav(outputPath, duration, {}, error) == RecordingResult::Saved;
+}
+
+RecordingResult recordMicrophoneToWavUntil(const fs::path& outputPath,
+                                          std::chrono::milliseconds maxDuration,
+                                          const std::function<RecordingAction()>& control,
+                                          std::string& error) {
+    if (!control) {
+        error = "Controlled recording requires a control callback.";
+        return RecordingResult::Failed;
+    }
+    return recordToWav(outputPath, maxDuration, control, error);
 }
