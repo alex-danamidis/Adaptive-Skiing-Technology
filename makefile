@@ -115,6 +115,26 @@ else
 	$(CXX) $(COBJECTS) $(CXXOBJECTS) $(CCOBJECTS) -o $(BUILD_PATH)/$(NAME) $(LDFLAGS)
 endif
 
+# Standalone host recorder. Keep its sources and audio flags out of the model build.
+RECORDER := $(BUILD_PATH)/record_mic
+ifeq ($(OS), Windows_NT)
+RECORDER := $(RECORDER).exe
+else ifeq ($(shell uname -s), Linux)
+RECORDER_FLAGS := -pthread
+RECORDER_LIBS := -ldl -lm
+endif
+
+.PHONY: record_mic
+record_mic: $(RECORDER)
+
+$(RECORDER): tools/record_mic.cpp microphone.cpp microphone.h third_party/miniaudio/miniaudio.h
+ifeq ($(OS), Windows_NT)
+	if not exist "$(BUILD_PATH)" mkdir "$(BUILD_PATH)"
+else
+	mkdir -p "$(BUILD_PATH)"
+endif
+	$(CXX) $(CXXFLAGS) -I. -Wall -g -Os $(RECORDER_FLAGS) $(filter %.cpp,$^) -o $@ $(RECORDER_LIBS)
+
 # Run command unit tests
 .PHONY: test_commands
 test_commands:
@@ -134,8 +154,10 @@ ifeq ($(OS), Windows_NT)
 	del /Q $(subst /,\,$(patsubst %.c,%.o,$(CSOURCES))) >nul 2>&1 || exit 0
 	del /Q $(subst /,\,$(patsubst %.cpp,%.o,$(CXXSOURCES))) >nul 2>&1 || exit 0
 	del /Q $(subst /,\,$(patsubst %.cc,%.o,$(CCSOURCES))) >nul 2>&1 || exit 0
+	del /Q "$(subst /,\,$(RECORDER))" >nul 2>&1 || exit 0
 else
 	rm -f $(COBJECTS)
 	rm -f $(CCOBJECTS)
 	rm -f $(CXXOBJECTS)
+	rm -f "$(RECORDER)"
 endif
