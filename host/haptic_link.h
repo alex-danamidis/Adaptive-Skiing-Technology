@@ -19,7 +19,7 @@ public:
     bool isOpen() const { return handle_ != kInvalid; }
 
     void setCooldownMs(unsigned ms) { cooldown_ms_ = ms; }
-    bool send(Command cmd);
+    bool send(Command cmd, bool showCooldown = true);
 
 private:
     static constexpr intptr_t kInvalid = -1;

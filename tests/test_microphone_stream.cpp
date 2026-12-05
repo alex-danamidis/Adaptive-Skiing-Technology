@@ -16,6 +16,7 @@
 #include <sstream>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -316,14 +317,73 @@ void testWavRecorder() {
     assert(fs::remove(directory)); // Also verifies no .ast-recording directories remain.
 }
 
-void testListeningSession() {
-    enum class Finish { Space, Quit, Deadline, Fault, CompletedPrediction };
+void testLiveCommands(bool verbose) {
+    vector<CommandPrediction> scores;
+    AudioInferenceResult result;
+    result.scores[0] = result.scores[1] = 0.75f;
+    const auto selected = selectPrediction(result, scores);
+    assert(selected.label == audioModelInfo().labels[0] && selected.confidence == 0.75f);
+
+    std::ostringstream log;
+    const auto flags = std::cout.flags();
+    const auto precision = std::cout.precision();
+    auto* original = std::cout.rdbuf(log.rdbuf());
+    HapticLink link;
+    link.setCooldownMs(60000);
+    auto previous = Command::INVALID;
+    const CommandPrediction left{"left", 0.75f}, right{"right", 0.90f}, stop{"stop", 0.90f};
+
+    assert(liveCommandEvent(left, previous, verbose) == Command::LEFT && link.send(Command::LEFT, verbose));
+    assert(liveCommandEvent(left, previous, verbose) == Command::INVALID);
+    assert(liveCommandEvent(right, previous, verbose) == Command::RIGHT && !link.send(Command::RIGHT, verbose));
+    assert(liveCommandEvent(right, previous, verbose) == Command::INVALID);
+    assert(liveCommandEvent(stop, previous, verbose) == Command::STOP && link.send(Command::STOP, verbose));
+    assert(liveCommandEvent(stop, previous, verbose) == Command::INVALID);
+    assert(liveCommandEvent(left, previous, verbose) == Command::LEFT && !link.send(Command::LEFT, verbose));
+    link.setCooldownMs(0); // Simulate the cooldown having elapsed without sleeping.
+    assert(liveCommandEvent(left, previous, verbose) == Command::INVALID);
+
+    for (const CommandPrediction& rejected : {CommandPrediction{"left", 0.74f}, {"noise", 0.99f},
+                                               {"unknown", 0.99f}}) {
+        assert(liveCommandEvent(rejected, previous, verbose) == Command::INVALID);
+        assert(liveCommandEvent(left, previous, verbose) == Command::LEFT);
+    }
+    std::cout.rdbuf(original);
+    std::cout.flags(flags);
+    std::cout.precision(precision);
+    if (verbose) {
+        assert(log.str().find("left 75.0% - Accepted\n[haptic] (dry run) LEFT -> '1'") != std::string::npos);
+        assert(log.str().find("right 90.0% - Accepted\n[haptic] RIGHT suppressed (cooldown)") != std::string::npos);
+        assert(log.str().find("right 90.0% - Duplicate\n") != std::string::npos);
+        assert(log.str().find("[haptic] (dry run) STOP -> '3'") != std::string::npos);
+        assert(log.str().find("left 74.0% - Rejected\n") != std::string::npos);
+    } else {
+        assert(log.str() == "[haptic] (dry run) LEFT -> '1'\n[haptic] (dry run) STOP -> '3'\n");
+    }
+    assert(!link.isOpen());
+}
+
+void testListeningSession(bool verbose) {
+    enum class Finish { Space, Quit, Deadline, Fault, InferenceError, Mapped, Cooldown };
     const auto& model = audioModelInfo();
     MicrophoneCapture capture(model.sliceSamples);
     std::vector<std::int16_t> samples(model.sliceSamples);
     constexpr unsigned pollsPerSlice = 3; // Before reading, before inference, and after inference.
     const auto firstPredictionPoll = model.slicesPerWindow * pollsPerSlice;
-    for (auto finish : {Finish::Space, Finish::Quit, Finish::Deadline, Finish::Fault, Finish::CompletedPrediction}) {
+    HapticLink link;
+    link.setCooldownMs(60000);
+    // Each interruption is tested after inference and again immediately before dispatch.
+    const std::pair<Finish, unsigned> scenarios[] = {
+             {Finish::Space, firstPredictionPoll}, {Finish::Quit, firstPredictionPoll},
+             {Finish::Deadline, firstPredictionPoll}, {Finish::Fault, firstPredictionPoll},
+             {Finish::Space, firstPredictionPoll + 1}, {Finish::Quit, firstPredictionPoll + 1},
+             {Finish::Deadline, firstPredictionPoll + 1}, {Finish::Fault, firstPredictionPoll + 1},
+             {Finish::InferenceError, firstPredictionPoll - 1},
+             {Finish::Quit, pollsPerSlice + 1},
+             {Finish::Mapped, firstPredictionPoll + 2},
+             {Finish::Cooldown, firstPredictionPoll + 2}};
+    for (const auto& scenario : scenarios) {
+        const auto [finish, finishPoll] = scenario;
         auto simulatedNow = Clock::time_point{};
         std::ostringstream log;
         std::ostringstream errors;
@@ -332,12 +392,12 @@ void testListeningSession() {
         auto* original = std::cout.rdbuf(log.rdbuf());
         auto* originalErrors = std::cerr.rdbuf(errors.rdbuf());
         unsigned polls = 0;
-        const auto key = listenSession(capture, samples, 10s, [&](bool allowSpace) {
+        const auto key = listenSession(capture, samples, 10s, link, verbose, [&](bool allowSpace) {
             if (!allowSpace) {
                 return Key::None;
             }
             ++polls;
-            if (polls == firstPredictionPoll) {
+            if (polls == finishPoll) {
                 switch (finish) {
                     case Finish::Space: return Key::Space;
                     case Finish::Quit: return Key::Quit;
@@ -345,13 +405,14 @@ void testListeningSession() {
                     case Finish::Fault:
                         stub->sendNotification(ma_device_notification_type_rerouted);
                         return Key::None;
-                    case Finish::CompletedPrediction: break;
+                    case Finish::InferenceError:
+                        endContinuousSession();
+                        return Key::None;
+                    case Finish::Mapped:
+                    case Finish::Cooldown: return Key::Quit;
                 }
             }
-            if (polls > firstPredictionPoll) {
-                return Key::Quit;
-            }
-            if (polls % pollsPerSlice == 1) {
+            if (polls < firstPredictionPoll && polls % pollsPerSlice == 1) {
                 stub->feed(samples);
             }
             return Key::None;
@@ -360,11 +421,15 @@ void testListeningSession() {
         std::cout.flags(flags);
         std::cout.precision(precision);
         std::cerr.rdbuf(originalErrors);
-        const bool logged = log.str().find("Prediction:") != std::string::npos;
-        assert(logged == (finish == Finish::CompletedPrediction));
-        assert(errors.str().empty() == (finish != Finish::Fault));
+        const bool logged = log.str().find("% - ") != std::string::npos;
+        assert(logged == (verbose && finishPoll > firstPredictionPoll));
+        assert((log.str().find("(dry run)") != std::string::npos) == (finish == Finish::Mapped));
+        assert((log.str().find("suppressed (cooldown)") != std::string::npos) ==
+               (verbose && finish == Finish::Cooldown));
+        assert(errors.str().empty() == (finish != Finish::Fault && finish != Finish::InferenceError));
         assert(key == (finish == Finish::Space ? Key::Space :
-                       finish == Finish::Deadline || finish == Finish::Fault ? Key::None : Key::Quit));
+                       finish == Finish::Deadline || finish == Finish::Fault || finish == Finish::InferenceError
+                           ? Key::None : Key::Quit));
         assert(stub->device == nullptr && capture.queuedSamples() == 0);
         assert(classifySlice(samples.data(), samples.size()).error == AudioInferenceError::InvalidSession);
     }
@@ -372,7 +437,7 @@ void testListeningSession() {
     auto simulatedNow = Clock::time_point{};
     std::ostringstream errors;
     auto* original = std::cerr.rdbuf(errors.rdbuf());
-    const auto key = listenSession(capture, samples, 10s, [&](bool allowSpace) {
+    const auto key = listenSession(capture, samples, 10s, link, verbose, [&](bool allowSpace) {
         if (allowSpace) {
             simulatedNow += 2s;
         }
@@ -479,7 +544,10 @@ int main(int argc, char** argv) {
     testConcurrentDelivery();
     testFilter();
     testWavRecorder();
-    testListeningSession();
+    for (bool verbose : {false, true}) {
+        testLiveCommands(verbose);
+        testListeningSession(verbose);
+    }
     std::cout << "Microphone queue, pass-through filter, and WAV recorder tests passed.\n";
 
     std::cout << "Running the smoke-test pipeline with a simulated device.\n";

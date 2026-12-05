@@ -86,7 +86,7 @@ void HapticLink::close() {
     handle_ = kInvalid;
 }
 
-bool HapticLink::send(Command cmd) {
+bool HapticLink::send(Command cmd, bool showCooldown) {
     const char byte = commandToByte(cmd);
     if (byte == 0) return false; //nothing to send
 
@@ -94,7 +94,9 @@ bool HapticLink::send(Command cmd) {
     if (has_last_ && cmd != Command::STOP) {
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_sent_).count();
         if (ms < static_cast<long long>(cooldown_ms_)) {
-            std::cout << "[haptic] " << commandName(cmd) << " suppressed (cooldown)\n";
+            if (showCooldown) {
+                std::cout << "[haptic] " << commandName(cmd) << " suppressed (cooldown)\n";
+            }
             return false;
         }
     }

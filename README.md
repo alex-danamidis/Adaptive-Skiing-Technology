@@ -37,9 +37,14 @@ Choose a new output filename in an existing directory. The recorder preserves ex
 ```sh
 make -j 4
 ./build/app --listen --session-ms 3000
+./build/app --listen --session-ms 3000 --verbose
 ```
 
-Use `mingw32-make` and `./build/app.exe` on Windows. Press Space to start or stop listening and Q or Ctrl+C to exit. Sessions return to the ready prompt at the time limit, which defaults to 10,000 ms. Predictions start after three warm-up slices. Live mode prints the winning label and confidence, writes no WAV, and rejects file paths and serial options. Treat live scores as diagnostics given the model's known false activations on silence.
+Use `mingw32-make` and `./build/app.exe` on Windows. Press Space to start or stop listening and Q or Ctrl+C to exit. Sessions return to the ready prompt at the time limit, which defaults to 10,000 ms. Predictions start after three warm-up slices. Live mode writes no WAV and rejects file paths and serial options.
+
+By default, live mode shows session status, successful dry-run mappings, and errors. Add `--verbose` to see the winning label, confidence, and outcome on one line, plus cooldown diagnostics. `Accepted` marks a prediction eligible for dispatch. A separate `(dry run)` line shows the mapped byte. Live mode opens no serial connection.
+
+Live mode validates the winner at the existing 75% threshold. Repeated valid predictions for the same command produce one event until a different valid command or a rejected prediction appears. Duplicate tracking resets with each session. The 1.5-second haptic cooldown persists across sessions, and STOP bypasses it. Events blocked by cooldown are dropped. The current model can still predict GO at high confidence on silence.
 
 Tap Space and allow a quiet period between taps. Windows uses the system repeat delay plus a margin, with a 600 ms minimum and a fallback of about 1.1 seconds. The macOS and Linux quiet period is 600 ms. Quick taps may be ignored, and delayed repeats can still toggle listening in some terminals. Q and Ctrl+C bypass the quiet period. Input pressed during device startup or inference is handled when that operation returns.
 

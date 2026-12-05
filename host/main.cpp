@@ -1,4 +1,3 @@
-#include <algorithm>
 #include <charconv>
 #include <cstdint>
 #include <iostream>
@@ -91,6 +90,16 @@ bool read_wav_file(const string& path, vector<int16_t>& pcm){
     return true;
 }
 
+static CommandPrediction selectPrediction(const AudioInferenceResult& result, vector<CommandPrediction>& scores) {
+    const auto& labels = audioModelInfo().labels;
+    scores.resize(labels.size());
+    for (size_t i = 0; i < labels.size(); ++i) {
+        scores[i].label = labels[i];
+        scores[i].confidence = result.scores[i];
+    }
+    return classifyCommand(scores);
+}
+
 void classify_file(const string& file_path, bool verbose=false){
     vector<int16_t> audio_buffer;
     if(!read_wav_file(file_path, audio_buffer)){
@@ -108,15 +117,8 @@ void classify_file(const string& file_path, bool verbose=false){
         return;
     }
 
-    // converts results to a vector
-    std::vector<CommandPrediction> scores;
-
-    for (size_t i = 0; i < model.labels.size(); i++) {
-        scores.push_back({model.labels[i], result.scores[i]});
-    }
-
-    // classify and validate the command
-    CommandPrediction prediction = classifyCommand(scores);
+    vector<CommandPrediction> scores;
+    const auto prediction = selectPrediction(result, scores);
     Command command = validateCommand(prediction);
 
     if(verbose){
@@ -146,10 +148,31 @@ void classify_file(const string& file_path, bool verbose=false){
 namespace {
 using namespace std::chrono_literals;
 
+Command liveCommandEvent(const CommandPrediction& prediction, Command& previous, bool verbose) {
+    const auto command = validateCommand(prediction);
+    if (verbose) {
+        cout << prediction.label << " " << fixed << setprecision(1)
+             << prediction.confidence * 100.0f << "% - ";
+    }
+    if (command == Command::INVALID) {
+        if (verbose) cout << "Rejected\n" << flush;
+        previous = Command::INVALID;
+        return Command::INVALID;
+    }
+    if (command == previous) {
+        if (verbose) cout << "Duplicate\n" << flush;
+        return Command::INVALID;
+    }
+    // Remember the event even if the link drops it during cooldown.
+    previous = command;
+    if (verbose) cout << "Accepted\n" << flush;
+    return command;
+}
+
 // The input and clock are supplied by the host loop so session boundaries can be tested without a terminal.
 template<class ReadKey, class Now>
 Key listenSession(MicrophoneCapture& capture, vector<int16_t>& samples, chrono::milliseconds limit,
-                  ReadKey readKey, Now now) {
+                   HapticLink& dryRunLink, bool verbose, ReadKey readKey, Now now) {
     PcmFilter filter;
     filter.reset();
     string error;
@@ -165,12 +188,22 @@ Key listenSession(MicrophoneCapture& capture, vector<int16_t>& samples, chrono::
 
     const auto started = now();
     auto lastDelivery = started;
+    vector<CommandPrediction> scores;
+    auto previous = Command::INVALID;
     Key key = readKey(false); // Ignore Space queued during startup, while still observing Q.
     bool expired = false;
     const auto pollActive = [&] {
         key = readKey(true);
         expired = chrono::duration_cast<chrono::milliseconds>(now() - started) >= limit;
         return key == Key::None && !expired;
+    };
+    const auto captureHealthy = [&] {
+        const auto health = capture.health();
+        if (health != CaptureReadStatus::Ready) {
+            error = captureReadError(health);
+            return false;
+        }
+        return true;
     };
     if (key == Key::None) {
         cout << "Listening (limit " << limit.count() << " ms). Space stops. Q exits.\n" << flush;
@@ -198,12 +231,7 @@ Key listenSession(MicrophoneCapture& capture, vector<int16_t>& samples, chrono::
         filter.process(samples.data(), samples.size());
         const auto result = classifySlice(samples.data(), samples.size());
         // Input, time, and capture health may have changed during the blocking SDK call.
-        if (!pollActive()) {
-            break;
-        }
-        const auto health = capture.health();
-        if (health != CaptureReadStatus::Ready) {
-            error = captureReadError(health);
+        if (!pollActive() || !captureHealthy()) {
             break;
         }
         if (result.status == AudioInferenceStatus::Error) {
@@ -212,9 +240,14 @@ Key listenSession(MicrophoneCapture& capture, vector<int16_t>& samples, chrono::
             break;
         }
         if (result.status == AudioInferenceStatus::Prediction) {
-            const auto best = max_element(result.scores.begin(), result.scores.end());
-            cout << "Prediction: " << audioModelInfo().labels[best - result.scores.begin()]
-                 << " " << fixed << setprecision(1) << *best * 100.0f << "%\n" << flush;
+            const auto command = liveCommandEvent(selectPrediction(result, scores), previous, verbose);
+            if (command != Command::INVALID) {
+                if (!pollActive() || !captureHealthy()) {
+                    break;
+                }
+                dryRunLink.send(command, verbose);
+                cout << flush;
+            }
         }
     }
 
@@ -231,7 +264,7 @@ Key listenSession(MicrophoneCapture& capture, vector<int16_t>& samples, chrono::
     return key;
 }
 
-int runListening(chrono::milliseconds limit) {
+int runListening(chrono::milliseconds limit, bool verbose) {
     const auto& model = audioModelInfo();
     if (model.sampleRate != kMicrophoneSampleRate) {
         cerr << "The microphone and model sample rates differ.\n";
@@ -245,6 +278,7 @@ int runListening(chrono::milliseconds limit) {
 
     MicrophoneCapture capture(model.sliceSamples);
     vector<int16_t> samples(model.sliceSamples);
+    HapticLink dryRunLink; // Left unopened, with cooldown shared across listening sessions.
     auto key = keyboard.read(false);
     while (key != Key::Quit && key != Key::Error) {
         cout << "Ready. Space starts listening. Q exits.\n" << flush;
@@ -252,7 +286,8 @@ int runListening(chrono::milliseconds limit) {
             this_thread::sleep_for(5ms);
         }
         if (key == Key::Space) {
-            key = listenSession(capture, samples, limit, [&](bool allowSpace) { return keyboard.read(allowSpace); },
+            key = listenSession(capture, samples, limit, dryRunLink, verbose,
+                                [&](bool allowSpace) { return keyboard.read(allowSpace); },
                                 [] { return chrono::steady_clock::now(); });
             if (key != Key::Quit && key != Key::Error) {
                 key = keyboard.discardQueuedSpace();
@@ -273,6 +308,7 @@ int main(int argc, char **argv) {
     string port = "";
     bool is_directory = false;
     bool listen = false;
+    bool verbose = false;
     bool fileModeRequested = false;
     bool unknownOption = false;
     bool hasSessionLimit = false;
@@ -311,6 +347,8 @@ int main(int argc, char **argv) {
             }
         }else if(string_view(argv[i]) == "--listen"){
             listen = true;
+        }else if(string_view(argv[i]) == "--verbose"){
+            verbose = true;
         }else if(string_view(argv[i]) == "--session-ms"){
             if(i + 1 == argc || hasSessionLimit){
                 cerr << "Error: Use --session-ms once with a positive integer.\n";
@@ -335,13 +373,17 @@ int main(int argc, char **argv) {
 
     if(listen){
         if(fileModeRequested || unknownOption){
-            cerr << "Error: --listen accepts only --session-ms. WAV paths and serial options are file-mode arguments.\n";
+            cerr << "Error: --listen accepts only --session-ms and --verbose. WAV paths and serial options are file-mode arguments.\n";
             return 1;
         }
-        return runListening(sessionLimit);
+        return runListening(sessionLimit, verbose);
     }
     if(hasSessionLimit){
         cerr << "Error: --session-ms requires --listen.\n";
+        return 1;
+    }
+    if(verbose){
+        cerr << "Error: --verbose requires --listen.\n";
         return 1;
     }
 
@@ -349,7 +391,8 @@ int main(int argc, char **argv) {
         cerr << "Usage:\n"; 
         cerr << " Single file: " << argv[0] << " -f <path_to_wav_file>\n";
         cerr << " Directory: " << argv[0] << " -d <path_to_directory>\n";
-        cerr << " Live listening: " << argv[0] << " --listen [--session-ms 10000]\n";
+        cerr << " Live listening: " << argv[0] << " --listen [--session-ms 10000] [--verbose]\n";
+        cerr << "   --verbose shows predictions, command decisions, and cooldown diagnostics.\n";
         cerr << "Example:\n"; 
         cerr << " " << argv[0] << " -f samples/stop_01.wav\n";
         cerr << " " << argv[0] << " -d wavSamples/\n";
