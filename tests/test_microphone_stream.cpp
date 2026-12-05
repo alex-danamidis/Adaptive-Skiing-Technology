@@ -13,6 +13,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -130,6 +131,11 @@ void testDeviceUninit(ma_device* device) {
 #undef ma_device_stop
 #undef ma_device_uninit
 
+// Exercise the app's session loop with scripted input while keeping the test's own entry point.
+#define main astApplicationMain
+#include "../main.cpp"
+#undef main
+
 namespace {
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
@@ -175,23 +181,22 @@ void testQueue() {
     stub->feed({30});
     assert(capture.queuedSamples() == 7);
     assert((next == std::array<std::int16_t, 4>{9, 10, 11, 12}));
-    std::size_t drained = 0;
-    assert(!capture.stopAndDrain(next.data(), next.size(), drained, error));
-    assert(drained == 0 && error == captureReadError(CaptureReadStatus::Overrun));
+    assert(!capture.stop(error) && error == captureReadError(CaptureReadStatus::Overrun));
+    assert(stub->device == nullptr && capture.queuedSamples() == 0);
+    assert(capture.stop(error) && error.empty());
 
     assert(capture.start(error));
     stub->feed(nullptr, 1);
     assert(capture.tryReadSlice(next.data(), next.size()) == CaptureReadStatus::DeviceError);
-    assert(capture.stop(error));
+    assert(!capture.stop(error) && error == captureReadError(CaptureReadStatus::DeviceError));
     assert(capture.start(error));
     stub->sendNotification(ma_device_notification_type_rerouted);
     assert(capture.tryReadSlice(next.data(), next.size()) == CaptureReadStatus::DeviceError);
-    assert(capture.stop(error));
+    assert(!capture.stop(error) && error == captureReadError(CaptureReadStatus::DeviceError));
     assert(capture.start(error));
     stub->started = false;
     assert(capture.readAvailable(next.data(), next.size()).status == CaptureReadStatus::DeviceError);
-    assert(!capture.stopAndDrain(next.data(), next.size(), drained, error));
-    assert(drained == 0 && stub->device == nullptr);
+    assert(!capture.stop(error) && stub->device == nullptr);
 
     stub->failStart = true;
     assert(!capture.start(error) && stub->device == nullptr);
@@ -199,8 +204,7 @@ void testQueue() {
     assert(capture.start(error));
     stub->feed({91, 92});
     stub->finalBatch = {93};
-    assert(capture.stopAndDrain(next.data(), next.size(), drained, error));
-    assert(drained == 3 && next[0] == 91 && next[1] == 92 && next[2] == 93);
+    assert(capture.stop(error));
     stub->finalBatch.clear();
     assert(capture.queuedSamples() == 0);
 
@@ -282,8 +286,6 @@ void testWavRecorder() {
                            ("ast-wav-test-" + std::to_string(Clock::now().time_since_epoch().count()));
     assert(fs::create_directory(directory));
     const auto fixed = directory / "fixed.wav";
-    const auto partial = directory / "partial.wav";
-    const auto limited = directory / "limited.wav";
     const auto rejected = directory / "rejected.wav";
     std::string error;
 
@@ -296,31 +298,89 @@ void testWavRecorder() {
     assert(!recordMicrophoneToWav(fixed, 333ms, error));
     checkWav(fixed, {stub->firstBatch.begin(), stub->firstBatch.begin() + 5328});
 
-    stub->firstBatch = {-32768, 19, 23};
-    stub->finalBatch = {32767};
-    const auto save = [] { return RecordingAction::Save; };
-    const auto wait = [] { return RecordingAction::Continue; };
-    assert(recordMicrophoneToWavUntil(partial, 1s, save, error) == RecordingResult::Saved);
-    checkWav(partial, {-32768, 19, 23, 32767});
-    assert(recordMicrophoneToWavUntil(limited, 1ms, wait, error) == RecordingResult::SavedAtLimit);
-    checkWav(limited, {-32768, 19, 23, 32767});
-
     stub->firstBatch.resize(16);
-    const auto discard = [] { return RecordingAction::Discard; };
-    assert(recordMicrophoneToWavUntil(rejected, 1ms, discard, error) == RecordingResult::Discarded);
+    stub->finalBatch.resize(8001); // A callback at shutdown can still invalidate the recording.
+    assert(!recordMicrophoneToWav(rejected, 1ms, error));
+    assert(error == captureReadError(CaptureReadStatus::Overrun));
     assert(!fs::exists(rejected) && stub->device == nullptr);
 
-    stub->firstBatch.clear();
     stub->finalBatch.clear();
-    assert(recordMicrophoneToWavUntil(rejected, 1ms, wait, error) == RecordingResult::Failed);
-    assert(!fs::exists(rejected));
-    stub->firstBatch.resize(8001);
-    assert(recordMicrophoneToWavUntil(rejected, 1s, wait, error) == RecordingResult::Failed);
-    assert(!fs::exists(rejected) && error == captureReadError(CaptureReadStatus::Overrun));
+    stub->firstBatch.resize(15);
+    const auto started = Clock::now();
+    assert(!recordMicrophoneToWav(rejected, 1ms, error));
+    assert(Clock::now() - started >= 1s && error.find("Timed out") != std::string::npos);
+    assert(!fs::exists(rejected) && stub->device == nullptr);
     stub->firstBatch.clear();
 
-    assert(fs::remove(fixed) && fs::remove(partial) && fs::remove(limited));
+    assert(fs::remove(fixed));
     assert(fs::remove(directory)); // Also verifies no .ast-recording directories remain.
+}
+
+void testListeningSession() {
+    enum class Finish { Space, Quit, Deadline, Fault, CompletedPrediction };
+    const auto& model = audioModelInfo();
+    MicrophoneCapture capture(model.sliceSamples);
+    std::vector<std::int16_t> samples(model.sliceSamples);
+    constexpr unsigned pollsPerSlice = 3; // Before reading, before inference, and after inference.
+    const auto firstPredictionPoll = model.slicesPerWindow * pollsPerSlice;
+    for (auto finish : {Finish::Space, Finish::Quit, Finish::Deadline, Finish::Fault, Finish::CompletedPrediction}) {
+        auto simulatedNow = Clock::time_point{};
+        std::ostringstream log;
+        std::ostringstream errors;
+        const auto flags = std::cout.flags();
+        const auto precision = std::cout.precision();
+        auto* original = std::cout.rdbuf(log.rdbuf());
+        auto* originalErrors = std::cerr.rdbuf(errors.rdbuf());
+        unsigned polls = 0;
+        const auto key = listenSession(capture, samples, 10s, [&](bool allowSpace) {
+            if (!allowSpace) {
+                return Key::None;
+            }
+            ++polls;
+            if (polls == firstPredictionPoll) {
+                switch (finish) {
+                    case Finish::Space: return Key::Space;
+                    case Finish::Quit: return Key::Quit;
+                    case Finish::Deadline: simulatedNow += 10s; return Key::None;
+                    case Finish::Fault:
+                        stub->sendNotification(ma_device_notification_type_rerouted);
+                        return Key::None;
+                    case Finish::CompletedPrediction: break;
+                }
+            }
+            if (polls > firstPredictionPoll) {
+                return Key::Quit;
+            }
+            if (polls % pollsPerSlice == 1) {
+                stub->feed(samples);
+            }
+            return Key::None;
+        }, [&] { return simulatedNow; });
+        std::cout.rdbuf(original);
+        std::cout.flags(flags);
+        std::cout.precision(precision);
+        std::cerr.rdbuf(originalErrors);
+        const bool logged = log.str().find("Prediction:") != std::string::npos;
+        assert(logged == (finish == Finish::CompletedPrediction));
+        assert(errors.str().empty() == (finish != Finish::Fault));
+        assert(key == (finish == Finish::Space ? Key::Space :
+                       finish == Finish::Deadline || finish == Finish::Fault ? Key::None : Key::Quit));
+        assert(stub->device == nullptr && capture.queuedSamples() == 0);
+        assert(classifySlice(samples.data(), samples.size()).error == AudioInferenceError::InvalidSession);
+    }
+
+    auto simulatedNow = Clock::time_point{};
+    std::ostringstream errors;
+    auto* original = std::cerr.rdbuf(errors.rdbuf());
+    const auto key = listenSession(capture, samples, 10s, [&](bool allowSpace) {
+        if (allowSpace) {
+            simulatedNow += 2s;
+        }
+        return Key::None;
+    }, [&] { return simulatedNow; });
+    std::cerr.rdbuf(original);
+    assert(key == Key::None && errors.str().find("No complete microphone slice") != std::string::npos);
+    assert(stub->device == nullptr && capture.queuedSamples() == 0);
 }
 
 int runLiveSmokeTest() {
@@ -419,6 +479,7 @@ int main(int argc, char** argv) {
     testConcurrentDelivery();
     testFilter();
     testWavRecorder();
+    testListeningSession();
     std::cout << "Microphone queue, pass-through filter, and WAV recorder tests passed.\n";
 
     std::cout << "Running the smoke-test pipeline with a simulated device.\n";

@@ -34,11 +34,12 @@ public:
     // The WAV recorder may consume partial slices.
     CaptureReadResult readAvailable(std::int16_t* destination, std::size_t capacity);
 
-    // Stop discards queued audio. On a healthy shutdown, stopAndDrain preserves up to capacity
-    // samples for the recorder, discarding the rest. Failed shutdown publishes no samples.
+    // Ready means capture is active and no fault is latched, regardless of queue occupancy.
+    CaptureReadStatus health();
+
+    // Stop always releases the device and discards queued audio, even when it reports a fault.
+    // Stopping an inactive device succeeds.
     bool stop(std::string& error);
-    bool stopAndDrain(std::int16_t* destination, std::size_t capacity,
-                      std::size_t& samplesRead, std::string& error);
 
     std::size_t queuedSamples() const;
     std::size_t capacitySamples() const;

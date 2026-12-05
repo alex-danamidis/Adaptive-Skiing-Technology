@@ -238,35 +238,24 @@ CaptureReadResult MicrophoneCapture::readAvailable(std::int16_t* destination, st
     return impl_->readActive(destination, capacity, false);
 }
 
-bool MicrophoneCapture::stop(std::string& error) {
-    error.clear();
-    const bool stopped = impl_->closeDevice(error);
-    impl_->resetQueue();
-    return stopped;
+CaptureReadStatus MicrophoneCapture::health() {
+    return impl_->status();
 }
 
-bool MicrophoneCapture::stopAndDrain(std::int16_t* destination, std::size_t capacity,
-                                     std::size_t& samplesRead, std::string& error) {
+bool MicrophoneCapture::stop(std::string& error) {
     error.clear();
-    samplesRead = 0;
+    if (!impl_->deviceOpen) {
+        return true;
+    }
     const auto before = impl_->status();
-    if (!impl_->closeDevice(error)) {
-        impl_->resetQueue();
-        return false;
-    }
-    // There is no producer now. Check for late faults before preserving the remaining PCM.
-    auto status = before == CaptureReadStatus::Ready ? impl_->fault.load(std::memory_order_acquire) : before;
-    if (status == CaptureReadStatus::Ready) {
-        const auto drained = impl_->read(destination, capacity, false);
-        status = drained.status;
-        samplesRead = drained.samples;
-    }
+    const bool stopped = impl_->closeDevice(error);
+    // Uninitialization quiesces the callback before the final fault check and queue reset.
+    const auto status = before == CaptureReadStatus::Ready ? impl_->fault.load(std::memory_order_acquire) : before;
     impl_->resetQueue();
-    if (status != CaptureReadStatus::Ready && status != CaptureReadStatus::Pending) {
+    if (stopped && status != CaptureReadStatus::Ready) {
         error = captureReadError(status);
-        return false;
     }
-    return true;
+    return stopped && status == CaptureReadStatus::Ready;
 }
 
 std::size_t MicrophoneCapture::queuedSamples() const {

@@ -41,6 +41,7 @@ AudioInferenceResult collectScores(const ei_impulse_result_t& sdk, bool allowWar
     AudioInferenceResult result;
     result.dspMicros = sdk.timing.dsp_us;
     result.inferenceMicros = sdk.timing.classification_us;
+    result.anomalyMicros = sdk.timing.anomaly_us;
     bool hasScores = false;
     for (std::size_t i = 0; i < result.scores.size(); ++i) {
         const auto& classification = sdk.classification[i];

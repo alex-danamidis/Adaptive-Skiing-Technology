@@ -7,7 +7,7 @@ NAME = app
 BUILD_PATH = ./build
 
 # Location of main.cpp (must use C++ compiler for main)
-CXXSOURCES = main.cpp commands.cpp haptic_link.cpp
+CXXSOURCES = main.cpp commands.cpp haptic_link.cpp host_keyboard.cpp microphone.cpp pcm_filter.cpp audio_inference.cpp
 
 # Search path for header files (current directory)
 CFLAGS += -I.
@@ -109,13 +109,13 @@ app: $(COBJECTS) $(CXXOBJECTS) $(CCOBJECTS)
 ifeq ($(OS), Windows_NT) # if on windows, use a response file to avoid command line length limit
 	if not exist build mkdir build
 	$(file >link_objects.rsp,$(COBJECTS) $(CXXOBJECTS) $(CCOBJECTS))
-	$(CXX) @link_objects.rsp -o $(BUILD_PATH)/$(NAME) $(LDFLAGS)
+	$(CXX) @link_objects.rsp -o $(BUILD_PATH)/$(NAME) $(LDFLAGS) $(RECORDER_LIBS)
 else
 	mkdir -p $(BUILD_PATH)
-	$(CXX) $(COBJECTS) $(CXXOBJECTS) $(CCOBJECTS) -o $(BUILD_PATH)/$(NAME) $(LDFLAGS)
+	$(CXX) $(COBJECTS) $(CXXOBJECTS) $(CCOBJECTS) -o $(BUILD_PATH)/$(NAME) $(LDFLAGS) $(RECORDER_FLAGS) $(RECORDER_LIBS)
 endif
 
-# Standalone host recorder. Keep its sources and audio flags out of the model build.
+# Standalone host WAV recorder shares the microphone implementation with the app.
 RECORDER := $(BUILD_PATH)/record_mic
 ifeq ($(OS), Windows_NT)
 RECORDER := $(RECORDER).exe
@@ -164,6 +164,12 @@ test_microphone_stream: $(MICROPHONE_TEST)
 audio_inference.o: audio_inference.cpp audio_inference.h
 	$(CXX) $(CFLAGS) $(CXXFLAGS) -c $< -o $@
 
+main.o: main.cpp audio_inference.h commands.h haptic_link.h host_keyboard.h microphone.h pcm_filter.h
+	$(CXX) $(CFLAGS) $(CXXFLAGS) -c $< -o $@
+
+host_keyboard.o: host_keyboard.cpp host_keyboard.h
+	$(CXX) $(CFLAGS) $(CXXFLAGS) -c $< -o $@
+
 tools/replay_audio.o: tools/replay_audio.cpp audio_inference.h third_party/miniaudio/miniaudio.h
 	$(CXX) $(CFLAGS) $(CXXFLAGS) -c $< -o $@
 
@@ -177,7 +183,7 @@ pcm_filter.o: pcm_filter.cpp pcm_filter.h
 	$(CXX) $(CFLAGS) $(CXXFLAGS) -c $< -o $@
 
 # The test substitutes the device calls in microphone.cpp and exercises the real ring buffer.
-tests/test_microphone_stream.o: tests/test_microphone_stream.cpp microphone.cpp microphone.h wav_recording.h pcm_filter.h audio_inference.h third_party/miniaudio/miniaudio.h
+tests/test_microphone_stream.o: tests/test_microphone_stream.cpp main.cpp microphone.cpp microphone.h wav_recording.h pcm_filter.h audio_inference.h host_keyboard.h commands.h haptic_link.h third_party/miniaudio/miniaudio.h
 	$(CXX) $(CFLAGS) $(CXXFLAGS) $(RECORDER_FLAGS) -UNDEBUG -c $< -o $@
 
 $(REPLAY): tools/replay_audio.o audio_inference.o microphone.o $(MODEL_OBJECTS)
@@ -200,7 +206,7 @@ else
 	$(CXX) $^ -o $@ $(LDFLAGS)
 endif
 
-$(MICROPHONE_TEST): tests/test_microphone_stream.o wav_recording.o pcm_filter.o audio_inference.o $(MODEL_OBJECTS)
+$(MICROPHONE_TEST): tests/test_microphone_stream.o wav_recording.o pcm_filter.o audio_inference.o host_keyboard.o commands.o haptic_link.o $(MODEL_OBJECTS)
 ifeq ($(OS), Windows_NT)
 	if not exist "$(BUILD_PATH)" mkdir "$(BUILD_PATH)"
 	$(file >microphone_test_link_objects.rsp,$^)
@@ -230,14 +236,14 @@ ifeq ($(OS), Windows_NT)
 	del /Q $(subst /,\,$(patsubst %.cpp,%.o,$(CXXSOURCES))) >nul 2>&1 || exit 0
 	del /Q $(subst /,\,$(patsubst %.cc,%.o,$(CCSOURCES))) >nul 2>&1 || exit 0
 	del /Q "$(subst /,\,$(RECORDER))" >nul 2>&1 || exit 0
-	del /Q audio_inference.o microphone.o tools\replay_audio.o tests\test_audio_inference.o replay_link_objects.rsp audio_test_link_objects.rsp >nul 2>&1 || exit 0
+	del /Q tools\replay_audio.o tests\test_audio_inference.o replay_link_objects.rsp audio_test_link_objects.rsp >nul 2>&1 || exit 0
 	del /Q "$(subst /,\,$(REPLAY))" "$(subst /,\,$(AUDIO_TEST))" >nul 2>&1 || exit 0
-	del /Q wav_recording.o pcm_filter.o tools\record_mic.o tests\test_microphone_stream.o microphone_test_link_objects.rsp "$(subst /,\,$(MICROPHONE_TEST))" >nul 2>&1 || exit 0
+	del /Q wav_recording.o tools\record_mic.o tests\test_microphone_stream.o microphone_test_link_objects.rsp "$(subst /,\,$(MICROPHONE_TEST))" >nul 2>&1 || exit 0
 else
 	rm -f $(COBJECTS)
 	rm -f $(CCOBJECTS)
 	rm -f $(CXXOBJECTS)
 	rm -f "$(RECORDER)"
-	rm -f audio_inference.o microphone.o tools/replay_audio.o tests/test_audio_inference.o "$(REPLAY)" "$(AUDIO_TEST)"
-	rm -f wav_recording.o pcm_filter.o tools/record_mic.o tests/test_microphone_stream.o "$(MICROPHONE_TEST)"
+	rm -f tools/replay_audio.o tests/test_audio_inference.o "$(REPLAY)" "$(AUDIO_TEST)"
+	rm -f wav_recording.o tools/record_mic.o tests/test_microphone_stream.o "$(MICROPHONE_TEST)"
 endif

@@ -30,19 +30,18 @@ The recorder uses the default microphone and accepts durations of 1 to 10,000 mi
 
 Choose a new output filename in an existing directory. The recorder preserves existing files and reports success only after it publishes a complete WAV. An interrupted process may leave an `<output>.ast-recording` directory beside the destination. After confirming the recorder has exited, remove that directory before retrying the same name. On POSIX, the output filesystem must support hard links for publication without replacement.
 
-### Interactive recording
+## Listen continuously
 
 ```sh
-mkdir -p recordings
-./build/record_mic --interactive recordings --max-duration-ms 3000
-./build/app -f recordings/recording-001.wav
+make -j 4
+./build/app --listen --session-ms 3000
 ```
 
-On Windows PowerShell, use `New-Item -ItemType Directory -Force recordings` and the `.exe` commands. Run the recorder in a console or terminal. Press Space when ready, wait for `Recording`, and speak one command. Press Space again to save or Q to cancel and exit. After an attempt finishes, you can start another from the ready prompt. The tool prints the saved path and skips existing filenames.
+Use `mingw32-make` and `./build/app.exe` on Windows. Press Space to start or stop listening and Q or Ctrl+C to exit. Sessions return to the ready prompt at the time limit, which defaults to 10,000 ms. Predictions start after three warm-up slices. Live mode prints the winning label and confidence, writes no WAV, and rejects file paths and serial options. Treat live scores as diagnostics given the model's known false activations on silence.
 
-Interactive recording defaults to a 3,000 ms limit. At the limit, it stops and saves the frames captured so far and reports `Recording limit reached. Saved`. If Q and the limit are observed in the same input poll, cancellation wins. Empty or failed captures produce no new WAV. Both duration options accept 1 to 10,000 ms. Fixed-duration mode still allows up to one extra second for the requested frames to arrive. Interactive mode uses no frame-delivery grace period. Run `app -f` separately with the saved path.
+Tap Space and allow a quiet period between taps. Windows uses the system repeat delay plus a margin, with a 600 ms minimum and a fallback of about 1.1 seconds. The macOS and Linux quiet period is 600 ms. Quick taps may be ignored, and delayed repeats can still toggle listening in some terminals. Q and Ctrl+C bypass the quiet period. Input pressed during device startup or inference is handled when that operation returns.
 
-Tap Space and allow a quiet period between taps. On Windows the recorder uses the system repeat delay plus a margin, with a 600 ms minimum and a fallback of about 1.1 seconds. Some terminals synthesize key releases, so every Space key-down extends the quiet period. On macOS and Linux the quiet period is 600 ms, including after each attempt. Quick taps may be ignored and a held key can still toggle if its repeat delay exceeds the quiet period, for example in a remote terminal. Use a recording limit comfortably above the quiet period if you want to stop manually. Q and Ctrl+C can cancel active capture regardless of the Space quiet period. Input pressed during device setup or WAV finalization is handled when those operations return.
+Use the standalone fixed-duration recorder above when you need a training or debug WAV.
 
 ## Qualify continuous inference offline
 
@@ -69,5 +68,5 @@ Use `mingw32-make` and `./build/test_microphone_stream.exe --live` on Windows. T
 
 Capture uses a queue sized for two model slices. Its occupancy is sampled before each read, so the reported peak can miss brief spikes between polls. An overrun ends the test so inference cannot continue across missing samples. Check delivery gaps and queue occupancy on each microphone backend you plan to use.
 
-To check the shared recorder with a non-slice-aligned length, build `record_mic` and run `./build/record_mic stage4-fixed.wav --duration-ms 333` with a new output path. Expect 5,328 samples and a 10,700-byte WAV. In interactive mode, save early, let a recording auto-save at the limit, and then press Q during another capture. Confirm the two saved WAVs play back, the cancelled attempt leaves no new file, and an existing output name is refused.
+To check the shared recorder with a non-slice-aligned length, build `record_mic` and run `./build/record_mic fixed-333.wav --duration-ms 333` with a new output path. Expect 5,328 samples and a 10,700-byte WAV. Run the same command again to confirm the existing file is refused. To check the app separately, start and stop multiple `--listen` sessions, let one time out, and press Q during another. Predictions should stop with the session and each new session should warm up again.
 

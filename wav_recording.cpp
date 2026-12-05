@@ -28,66 +28,37 @@ constexpr unsigned kBytesPerFrame = sizeof(std::int16_t) * kChannelCount;
 constexpr auto kFixedFrameDeliveryGrace = 1s;
 constexpr auto kRecorderSliceSamples = kSampleRate / 4;
 
-enum class CaptureEnd { Complete, AtLimit, Discarded, Failed };
-
 bool audioFailure(std::string& error, const char* operation, ma_result result) {
     error = std::string(operation) + ": " + ma_result_description(result);
     return false;
 }
 
-CaptureEnd captureFrames(std::vector<std::int16_t>& samples, std::chrono::milliseconds duration,
-                         const std::function<RecordingAction()>& control, std::string& error) {
+bool captureFrames(std::vector<std::int16_t>& samples, std::chrono::milliseconds duration,
+                   std::string& error) {
     MicrophoneCapture capture(kRecorderSliceSamples);
     if (!capture.start(error)) {
-        return CaptureEnd::Failed;
+        return false;
     }
 
-    const auto deadline = std::chrono::steady_clock::now() + duration +
-                          (control ? 0s : kFixedFrameDeliveryGrace);
-    bool atLimit = false;
+    const auto deadline = std::chrono::steady_clock::now() + duration + kFixedFrameDeliveryGrace;
     std::size_t captured = 0;
     for (;;) {
-        // Observe discard before the frame cap or deadline so cancellation wins this poll.
-        const auto action = control ? control() : RecordingAction::Continue;
-        if (action == RecordingAction::Discard) {
-            return CaptureEnd::Discarded;
-        }
-
         const auto read = capture.readAvailable(samples.data() + captured, samples.size() - captured);
         if (read.status != CaptureReadStatus::Ready && read.status != CaptureReadStatus::Pending) {
             error = captureReadError(read.status);
-            return CaptureEnd::Failed;
+            return false;
         }
         captured += read.samples;
-        const bool full = captured == samples.size();
-        if (full && !control) {
-            break;
+        if (captured == samples.size()) {
+            // Reject faults observed at shutdown before the completed buffer can become a WAV.
+            return capture.stop(error);
         }
-        if (full || std::chrono::steady_clock::now() >= deadline) {
-            if (!control) {
-                error = "Timed out before receiving all microphone frames.";
-                return CaptureEnd::Failed;
-            }
-            atLimit = true;
-            break;
-        }
-        if (action == RecordingAction::Save) {
-            break;
+        if (std::chrono::steady_clock::now() >= deadline) {
+            error = "Timed out before receiving all microphone frames.";
+            return false;
         }
         std::this_thread::sleep_until(std::min(deadline, std::chrono::steady_clock::now() + 5ms));
     }
-
-    // Keep the final partial slice, up to the recording's frame cap, after callbacks have stopped.
-    std::size_t drained = 0;
-    if (!capture.stopAndDrain(samples.data() + captured, samples.size() - captured, drained, error)) {
-        return CaptureEnd::Failed;
-    }
-    samples.resize(captured + drained);
-    if (samples.empty()) {
-        error = "No audio frames were captured.";
-        return CaptureEnd::Failed;
-    }
-    return atLimit ? CaptureEnd::AtLimit : CaptureEnd::Complete;
 }
 
 // Decode a two- or four-byte WAV field independently of host byte order and alignment.
@@ -177,23 +148,25 @@ bool publishWav(const fs::path& temporaryPath, const fs::path& outputPath, std::
     return false;
 }
 
-RecordingResult recordToWav(const fs::path& outputPath, std::chrono::milliseconds duration,
-                            const std::function<RecordingAction()>& control, std::string& error) {
+} // namespace
+
+bool recordMicrophoneToWav(const fs::path& outputPath, std::chrono::milliseconds duration,
+                          std::string& error) {
     error.clear();
     if (duration < kMinRecordingDuration || duration > kMaxRecordingDuration) {
         error = "Recording duration must be between 1 and 10000 milliseconds.";
-        return RecordingResult::Failed;
+        return false;
     }
     if (!outputPath.has_filename()) {
         error = "An output filename is required.";
-        return RecordingResult::Failed;
+        return false;
     }
 
     std::error_code ec;
     const auto outputStatus = fs::symlink_status(outputPath, ec);
     if (outputStatus.type() != fs::file_type::not_found) {
         error = ec ? "Could not check the output path: " + ec.message() : "The output path already exists.";
-        return RecordingResult::Failed;
+        return false;
     }
 
     auto temporaryDirectory = outputPath;
@@ -202,41 +175,12 @@ RecordingResult recordToWav(const fs::path& outputPath, std::chrono::millisecond
     if (!fs::create_directory(temporaryDirectory, ec)) {
         error = ec ? "Could not create the temporary WAV directory: " + ec.message()
                    : "The temporary WAV directory already exists.";
-        return RecordingResult::Failed;
+        return false;
     }
     const TemporaryWav temporary{std::move(temporaryDirectory), std::move(temporaryFile)};
 
     const auto frameCount = static_cast<std::size_t>(duration.count()) * kSampleRate / 1000;
     std::vector<std::int16_t> samples(frameCount * kChannelCount);
-    const auto end = captureFrames(samples, duration, control, error);
-    switch (end) {
-        case CaptureEnd::Discarded:
-            return RecordingResult::Discarded;
-        case CaptureEnd::Failed:
-            return RecordingResult::Failed;
-        case CaptureEnd::Complete:
-        case CaptureEnd::AtLimit:
-            if (encodeWav(temporary.file, samples, error) && publishWav(temporary.file, outputPath, error)) {
-                return end == CaptureEnd::AtLimit ? RecordingResult::SavedAtLimit : RecordingResult::Saved;
-            }
-            return RecordingResult::Failed;
-    }
-    return RecordingResult::Failed;
-}
-} // namespace
-
-bool recordMicrophoneToWav(const fs::path& outputPath, std::chrono::milliseconds duration,
-                          std::string& error) {
-    return recordToWav(outputPath, duration, {}, error) == RecordingResult::Saved;
-}
-
-RecordingResult recordMicrophoneToWavUntil(const fs::path& outputPath,
-                                          std::chrono::milliseconds maxDuration,
-                                          const std::function<RecordingAction()>& control,
-                                          std::string& error) {
-    if (!control) {
-        error = "Controlled recording requires a control callback.";
-        return RecordingResult::Failed;
-    }
-    return recordToWav(outputPath, maxDuration, control, error);
+    return captureFrames(samples, duration, error) && encodeWav(temporary.file, samples, error) &&
+           publishWav(temporary.file, outputPath, error);
 }

@@ -1,4 +1,6 @@
-#include <stdio.h>
+#include <algorithm>
+#include <charconv>
+#include <cstdint>
 #include <iostream>
 #include <fstream>
 #include <vector>
@@ -8,10 +10,14 @@
 #include <iomanip>
 #include <chrono>
 #include <thread>
-#include "edge-impulse-sdk/classifier/ei_run_classifier.h"
+#include <string_view>
 
+#include "audio_inference.h"
 #include "commands.h"
 #include "haptic_link.h" 
+#include "host_keyboard.h"
+#include "microphone.h"
+#include "pcm_filter.h"
  
 
 using namespace std;
@@ -36,27 +42,7 @@ struct WavHeader{
 };
 #pragma pack(pop)
 
-struct AudioBufferSignal{
-    const float* buffer;
-    size_t total_samples;
-};
-
-int raw_audio_signal_get_data(size_t offset, size_t length, float *out_ptr){
-    extern AudioBufferSignal g_audio_signal;
-    for(size_t i = 0; i < length; i++){
-        if((offset + i) < g_audio_signal.total_samples){
-            out_ptr[i] = g_audio_signal.buffer[offset + i];
-        }
-        else{
-            out_ptr[i] = 0.0f;
-        }
-    }
-    return EIDSP_OK;
-}
-
-AudioBufferSignal g_audio_signal = {nullptr, 0};
-
-bool read_wav_file(const string& path, vector<float>& pcm_floats){
+bool read_wav_file(const string& path, vector<int16_t>& pcm){
     ifstream wav(path, ifstream::binary);
     if(!wav.is_open()){
         cerr << "Error: Could not open file: " << path << endl;
@@ -80,51 +66,53 @@ bool read_wav_file(const string& path, vector<float>& pcm_floats){
         return false;
     }
 
-    if(header.sample_rate != EI_CLASSIFIER_FREQUENCY){
-        cerr << "Warning: Expected sample rate " << EI_CLASSIFIER_FREQUENCY << " Hz, but file is " << header.sample_rate << " Hz.\n";
+    const auto modelRate = audioModelInfo().sampleRate;
+    if(header.sample_rate != modelRate){
+        cerr << "Warning: Expected sample rate " << modelRate << " Hz, but file is " << header.sample_rate << " Hz.\n";
     }
 
-    size_t num_samples = header.data_size / sizeof(int16_t);
-    vector<int16_t> raw_samples(num_samples);
-    wav.read(reinterpret_cast<char*>(raw_samples.data()), header.data_size);
-
-    pcm_floats.resize(num_samples);
-    for(size_t i = 0; i < num_samples; i++){
-        pcm_floats[i] = static_cast<float>(raw_samples[i]);
+    if(header.data_size % sizeof(int16_t) != 0){
+        cerr << "Error: WAV has an odd-byte PCM payload.\n";
+        return false;
+    }
+    wav.seekg(0, ios::end);
+    if(wav.tellg() < static_cast<streamoff>(sizeof(WavHeader)) + header.data_size){
+        cerr << "Error: WAV payload is truncated.\n";
+        return false;
+    }
+    wav.seekg(sizeof(WavHeader), ios::beg);
+    pcm.resize(header.data_size / sizeof(int16_t));
+    if(header.data_size != 0 && !wav.read(reinterpret_cast<char*>(pcm.data()), header.data_size)){
+        cerr << "Error: Could not read the complete WAV payload.\n";
+        return false;
     }
 
-    cout << "Loaded " << num_samples << " audio samples (" << (float)num_samples / header.sample_rate << "s) from " << path << "\n";
+    cout << "Loaded " << pcm.size() << " audio samples (" << (float)pcm.size() / header.sample_rate << "s) from " << path << "\n";
     return true;
 }
 
 void classify_file(const string& file_path, bool verbose=false){
-    vector<float> audio_buffer;
+    vector<int16_t> audio_buffer;
     if(!read_wav_file(file_path, audio_buffer)){
         cerr << "Skipping file: " << file_path << "\n";
         return;
     }
 
-    g_audio_signal.buffer = audio_buffer.data();
-    g_audio_signal.total_samples = audio_buffer.size();
-
-    signal_t signal;            // Wrapper for raw input buffer
-    signal.total_length = EI_CLASSIFIER_RAW_SAMPLE_COUNT;
-    signal.get_data = &raw_audio_signal_get_data;
-    ei_impulse_result_t result = { 0 }; // Used to store inference output
-    EI_IMPULSE_ERROR res = run_classifier(&signal, &result, false);       // Return code from inference
-    if(res != EI_IMPULSE_OK){
-        cerr << "Error: run_classifier failed with code: " << res << "\n";
+    const auto& model = audioModelInfo();
+    // Match the old signal callback: keep the first window and zero-pad short input.
+    audio_buffer.resize(model.windowSamples, 0);
+    const auto result = classifyWindow(audio_buffer.data(), audio_buffer.size());
+    if(result.status != AudioInferenceStatus::Prediction){
+        cerr << "Error: WAV inference failed (adapter error " << static_cast<int>(result.error)
+             << ", SDK status " << result.sdkError << ").\n";
         return;
     }
 
     // converts results to a vector
     std::vector<CommandPrediction> scores;
 
-    for (size_t i = 0; i < EI_CLASSIFIER_LABEL_COUNT; i++) {
-        CommandPrediction prediction;
-        prediction.label = result.classification[i].label;
-        prediction.confidence = result.classification[i].value;
-        scores.push_back(prediction);
+    for (size_t i = 0; i < model.labels.size(); i++) {
+        scores.push_back({model.labels[i], result.scores[i]});
     }
 
     // classify and validate the command
@@ -133,10 +121,12 @@ void classify_file(const string& file_path, bool verbose=false){
 
     if(verbose){
         cout << "\nClassification Results: " << file_path << "\n";
-        cout << "Timing: DSP " << result.timing.dsp << "ms, inference " << result.timing.classification << " ms, anomaly " << result.timing.anomaly << " ms\n\n";
+        const auto millis = [](int64_t micros) { return (micros + 500) / 1000; };
+        cout << "Timing: DSP " << millis(result.dspMicros) << "ms, inference "
+             << millis(result.inferenceMicros) << " ms, anomaly " << millis(result.anomalyMicros) << " ms\n\n";
 
-        for(size_t i = 0; i < EI_CLASSIFIER_LABEL_COUNT; i++){
-            cout << " " << left << setw(12) << result.classification[i].label << ": " << fixed << setprecision(3) << result.classification[i].value << "\n";
+        for(const auto& score : scores){
+            cout << " " << left << setw(12) << score.label << ": " << fixed << setprecision(3) << score.confidence << "\n";
         }
         cout << "\nPredicted Command: [" << prediction.label << "] (confidence: " << fixed << setprecision(1) << (prediction.confidence * 100.0f) << "%)\n";
     }
@@ -153,16 +143,147 @@ void classify_file(const string& file_path, bool verbose=false){
     }
 }
 
+namespace {
+using namespace std::chrono_literals;
+
+// The input and clock are supplied by the host loop so session boundaries can be tested without a terminal.
+template<class ReadKey, class Now>
+Key listenSession(MicrophoneCapture& capture, vector<int16_t>& samples, chrono::milliseconds limit,
+                  ReadKey readKey, Now now) {
+    PcmFilter filter;
+    filter.reset();
+    string error;
+    if (!beginContinuousSession()) {
+        cerr << "Could not initialize continuous inference.\n";
+        return Key::None;
+    }
+    if (!capture.start(error)) {
+        endContinuousSession();
+        cerr << error << '\n';
+        return Key::None;
+    }
+
+    const auto started = now();
+    auto lastDelivery = started;
+    Key key = readKey(false); // Ignore Space queued during startup, while still observing Q.
+    bool expired = false;
+    const auto pollActive = [&] {
+        key = readKey(true);
+        expired = chrono::duration_cast<chrono::milliseconds>(now() - started) >= limit;
+        return key == Key::None && !expired;
+    };
+    if (key == Key::None) {
+        cout << "Listening (limit " << limit.count() << " ms). Space stops. Q exits.\n" << flush;
+    }
+
+    while (key == Key::None && pollActive()) {
+        const auto read = capture.tryReadSlice(samples.data(), samples.size());
+        if (read == CaptureReadStatus::Pending) {
+            if (now() - lastDelivery >= 2s) {
+                error = "No complete microphone slice arrived for two seconds.";
+                break;
+            }
+            this_thread::sleep_for(2ms);
+            continue;
+        }
+        if (read != CaptureReadStatus::Ready) {
+            error = captureReadError(read);
+            break;
+        }
+        lastDelivery = now();
+        if (!pollActive()) {
+            break;
+        }
+
+        filter.process(samples.data(), samples.size());
+        const auto result = classifySlice(samples.data(), samples.size());
+        // Input, time, and capture health may have changed during the blocking SDK call.
+        if (!pollActive()) {
+            break;
+        }
+        const auto health = capture.health();
+        if (health != CaptureReadStatus::Ready) {
+            error = captureReadError(health);
+            break;
+        }
+        if (result.status == AudioInferenceStatus::Error) {
+            error = "Continuous inference failed (adapter error " + to_string(static_cast<int>(result.error)) +
+                    ", SDK status " + to_string(result.sdkError) + ").";
+            break;
+        }
+        if (result.status == AudioInferenceStatus::Prediction) {
+            const auto best = max_element(result.scores.begin(), result.scores.end());
+            cout << "Prediction: " << audioModelInfo().labels[best - result.scores.begin()]
+                 << " " << fixed << setprecision(1) << *best * 100.0f << "%\n" << flush;
+        }
+    }
+
+    string stopError;
+    const bool stopped = capture.stop(stopError);
+    endContinuousSession();
+    if (!error.empty() || !stopped) {
+        cerr << "Listening stopped. " << (error.empty() ? stopError : error) << '\n';
+    } else if (key == Key::None && expired) {
+        cout << "Listening limit reached.\n";
+    } else if (key == Key::Space) {
+        cout << "Listening stopped.\n";
+    }
+    return key;
+}
+
+int runListening(chrono::milliseconds limit) {
+    const auto& model = audioModelInfo();
+    if (model.sampleRate != kMicrophoneSampleRate) {
+        cerr << "The microphone and model sample rates differ.\n";
+        return 1;
+    }
+    Keyboard keyboard;
+    if (!keyboard.open()) {
+        cerr << "Live listening requires a usable console or terminal.\n";
+        return 1;
+    }
+
+    MicrophoneCapture capture(model.sliceSamples);
+    vector<int16_t> samples(model.sliceSamples);
+    auto key = keyboard.read(false);
+    while (key != Key::Quit && key != Key::Error) {
+        cout << "Ready. Space starts listening. Q exits.\n" << flush;
+        while ((key = keyboard.read()) == Key::None) {
+            this_thread::sleep_for(5ms);
+        }
+        if (key == Key::Space) {
+            key = listenSession(capture, samples, limit, [&](bool allowSpace) { return keyboard.read(allowSpace); },
+                                [] { return chrono::steady_clock::now(); });
+            if (key != Key::Quit && key != Key::Error) {
+                key = keyboard.discardQueuedSpace();
+            }
+        }
+    }
+    if (key == Key::Error) {
+        cerr << "Could not read keyboard input.\n";
+        return 1;
+    }
+    cout << "Exiting.\n";
+    return 0;
+}
+} // namespace
+
 int main(int argc, char **argv) {
     string target_path = "";
     string port = "";
     bool is_directory = false;
+    bool listen = false;
+    bool fileModeRequested = false;
+    bool unknownOption = false;
+    bool hasSessionLimit = false;
+    chrono::milliseconds sessionLimit{10000};
 
     for(int i = 1; i < argc; i++){
         if((strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--file") == 0)){
             if(i + 1 < argc){
                 target_path = argv[++i];
                 is_directory = false;
+                fileModeRequested = true;
             }
             else{
                 cerr << "Error: " << argv[i] << " requires a file path.\n";
@@ -173,29 +294,62 @@ int main(int argc, char **argv) {
             if(i + 1 < argc){
                 target_path = argv[++i];
                 is_directory = true;
+                fileModeRequested = true;
             }
             else{
                 cerr << "Error: " << argv[i] << " requires a directory path.\n";
                 return 1;
             }
         }else if(strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--port") == 0){
-            if(i + 1 < argc){
+            if(i + 1 < argc && string_view(argv[i + 1]) != "--listen"){
                 port = argv[++i];
+                fileModeRequested = true;
             }
             else{
                 cerr << "Error: " << argv[i] << " requires a serial port (e.g. /dev/ttyACM0 or COM5).\n";
                 return 1;
             }
-        }
-        else if(argv[i][0] != '-'){
+        }else if(string_view(argv[i]) == "--listen"){
+            listen = true;
+        }else if(string_view(argv[i]) == "--session-ms"){
+            if(i + 1 == argc || hasSessionLimit){
+                cerr << "Error: Use --session-ms once with a positive integer.\n";
+                return 1;
+            }
+            const string_view value = argv[++i];
+            chrono::milliseconds::rep count{};
+            const auto parsed = from_chars(value.data(), value.data() + value.size(), count);
+            if(parsed.ec != errc{} || parsed.ptr != value.data() + value.size() || count <= 0){
+                cerr << "Error: --session-ms requires a positive integer.\n";
+                return 1;
+            }
+            sessionLimit = chrono::milliseconds{count};
+            hasSessionLimit = true;
+        }else if(argv[i][0] != '-'){
             target_path = argv[i];
+            fileModeRequested = true;
+        }else{
+            unknownOption = true;
         }
+    }
+
+    if(listen){
+        if(fileModeRequested || unknownOption){
+            cerr << "Error: --listen accepts only --session-ms. WAV paths and serial options are file-mode arguments.\n";
+            return 1;
+        }
+        return runListening(sessionLimit);
+    }
+    if(hasSessionLimit){
+        cerr << "Error: --session-ms requires --listen.\n";
+        return 1;
     }
 
     if(target_path.empty()){
         cerr << "Usage:\n"; 
         cerr << " Single file: " << argv[0] << " -f <path_to_wav_file>\n";
         cerr << " Directory: " << argv[0] << " -d <path_to_directory>\n";
+        cerr << " Live listening: " << argv[0] << " --listen [--session-ms 10000]\n";
         cerr << "Example:\n"; 
         cerr << " " << argv[0] << " -f samples/stop_01.wav\n";
         cerr << " " << argv[0] << " -d wavSamples/\n";
