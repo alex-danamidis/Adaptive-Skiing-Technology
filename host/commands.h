@@ -3,7 +3,6 @@
 #include <string>
 #include <vector>
 
-// supported commands
 enum class Command {
     LEFT,
     RIGHT,
@@ -12,14 +11,12 @@ enum class Command {
     INVALID
 };
 
-// highest confidence prediction from the model
 struct CommandPrediction {
     std::string label;
     float confidence;
 };
 
-// function to find the highest confidence prediction
+// Tied positive scores keep the first label in model order.
 CommandPrediction classifyCommand(const std::vector<CommandPrediction>& scores);
 
-// function to validate/standardize the prediction
 Command validateCommand(const CommandPrediction& prediction);
