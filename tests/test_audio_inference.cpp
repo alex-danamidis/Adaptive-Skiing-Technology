@@ -1,5 +1,5 @@
 // Compile the adapter here to test private SDK result handling without a public fault hook.
-#include "../audio_inference.cpp"
+#include "../host/audio_inference.cpp"
 
 #include <cassert>
 #include <iostream>

@@ -124,7 +124,7 @@ void testDeviceUninit(ma_device* device) {
 #define ma_device_is_started testDeviceIsStarted
 #define ma_device_stop testDeviceStop
 #define ma_device_uninit testDeviceUninit
-#include "../microphone.cpp"
+#include "../host/microphone.cpp"
 #undef ma_device_init
 #undef ma_device_start
 #undef ma_device_is_started
@@ -133,7 +133,7 @@ void testDeviceUninit(ma_device* device) {
 
 // Exercise the app's session loop with scripted input while keeping the test's own entry point.
 #define main astApplicationMain
-#include "../main.cpp"
+#include "../host/main.cpp"
 #undef main
 
 namespace {

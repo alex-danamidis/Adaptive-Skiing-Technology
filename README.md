@@ -1,5 +1,7 @@
 # Adaptive-Skiing-Technology
 
+The host application lives in `host/`, the standalone recorder and replay utility in `tools/`, and the host tests in `tests/`. The root Makefile puts host executables, objects, and linker response files under `build/` by default. Set `BUILD_PATH` to use a separate output directory, such as `make -j 4 BUILD_PATH=build/linux`. Use the same setting with `make clean` to remove that build's generated files and preserve recordings.
+
 ## Run Model For Prototype
 ```
 make -j 4 // Number of cores used to make
