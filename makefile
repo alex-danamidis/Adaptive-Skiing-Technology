@@ -6,7 +6,7 @@ CXX ?= g++
 NAME = app
 BUILD_PATH = ./build
 
-HOST_SOURCES = $(addprefix host/,main.cpp commands.cpp haptic_link.cpp keyboard_input.cpp microphone.cpp audio_filter.cpp audio_inference.cpp)
+HOST_SOURCES = $(addprefix host/,main.cpp commands.cpp haptic_link.cpp keyboard_input.cpp microphone.cpp audio_filter.cpp audio_inference.cpp speaker_feedback.cpp)
 
 CFLAGS += -I. -Ihost -Itools -IEdgeImpulse-AI-Model
 
