@@ -58,3 +58,16 @@ The first three native slices are warm-up. Compare the label sequences and comma
 
 For fresh recordings, use `record_mic` to capture one WAV with several different commands, one with the same direction spoken at different intervals, and one with quiet, ambient sound, and unrelated speech. Leave about a second of room sound before the first utterance and after the last. Note the intended utterance times and replay each WAV individually with `replay_audio <recording.wav>`.
 
+## Verify shared microphone capture
+
+```sh
+make test_microphone_stream
+./build/test_microphone_stream --live
+```
+
+Use `mingw32-make` and `./build/test_microphone_stream.exe --live` on Windows. The build target runs the automated capture and recorder tests with a simulated device. The separate `--live` invocation opens the default microphone, runs eight slices through the pass-through filter and continuous classifier, and stops. Expect three warm-up lines, predictions from slice four, and a sampled peak queue occupancy at shutdown. Talk during capture if you want to observe score changes. Labels are diagnostics. The smoke test opens no serial connection and writes no WAV.
+
+Capture uses a queue sized for two model slices. Its occupancy is sampled before each read, so the reported peak can miss brief spikes between polls. An overrun ends the test so inference cannot continue across missing samples. Check delivery gaps and queue occupancy on each microphone backend you plan to use.
+
+To check the shared recorder with a non-slice-aligned length, build `record_mic` and run `./build/record_mic stage4-fixed.wav --duration-ms 333` with a new output path. Expect 5,328 samples and a 10,700-byte WAV. In interactive mode, save early, let a recording auto-save at the limit, and then press Q during another capture. Confirm the two saved WAVs play back, the cancelled attempt leaves no new file, and an existing output name is refused.
+

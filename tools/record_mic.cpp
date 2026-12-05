@@ -1,4 +1,4 @@
-#include "microphone.h"
+#include "wav_recording.h"
 
 #include <algorithm>
 #include <atomic>

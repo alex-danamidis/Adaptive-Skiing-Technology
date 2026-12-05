@@ -127,28 +127,39 @@ endif
 .PHONY: record_mic
 record_mic: $(RECORDER)
 
-$(RECORDER): tools/record_mic.cpp microphone.cpp microphone.h third_party/miniaudio/miniaudio.h
+$(RECORDER): tools/record_mic.o wav_recording.o microphone.o
 ifeq ($(OS), Windows_NT)
 	if not exist "$(BUILD_PATH)" mkdir "$(BUILD_PATH)"
 else
 	mkdir -p "$(BUILD_PATH)"
 endif
-	$(CXX) $(CXXFLAGS) -I. -Wall -g -Os $(RECORDER_FLAGS) $(filter %.cpp,$^) -o $@ $(RECORDER_LIBS)
+	$(CXX) $(RECORDER_FLAGS) $^ -o $@ $(RECORDER_LIBS)
+
+tools/record_mic.o: tools/record_mic.cpp wav_recording.h
+	$(CXX) $(CXXFLAGS) -I. -Wall -g -Os $(RECORDER_FLAGS) -c $< -o $@
+
+wav_recording.o: wav_recording.cpp wav_recording.h microphone.h third_party/miniaudio/miniaudio.h
+	$(CXX) $(CXXFLAGS) -I. -Wall -g -Os $(RECORDER_FLAGS) -c $< -o $@
 
 # Standalone offline inference tools share the host app's model objects.
 MODEL_OBJECTS := $(filter EdgeImpulse-AI-Model/%,$(COBJECTS) $(CXXOBJECTS) $(CCOBJECTS))
 REPLAY := $(BUILD_PATH)/replay_audio
 AUDIO_TEST := $(BUILD_PATH)/test_audio_inference
+MICROPHONE_TEST := $(BUILD_PATH)/test_microphone_stream
 ifeq ($(OS), Windows_NT)
 REPLAY := $(REPLAY).exe
 AUDIO_TEST := $(AUDIO_TEST).exe
+MICROPHONE_TEST := $(MICROPHONE_TEST).exe
 endif
 
-.PHONY: replay_audio test_audio_inference
+.PHONY: replay_audio test_audio_inference test_microphone_stream
 replay_audio: $(REPLAY)
 
 test_audio_inference: $(AUDIO_TEST)
 	$(AUDIO_TEST)
+
+test_microphone_stream: $(MICROPHONE_TEST)
+	$(MICROPHONE_TEST)
 
 audio_inference.o: audio_inference.cpp audio_inference.h
 	$(CXX) $(CFLAGS) $(CXXFLAGS) -c $< -o $@
@@ -161,6 +172,13 @@ microphone.o: microphone.cpp microphone.h third_party/miniaudio/miniaudio.h
 
 tests/test_audio_inference.o: tests/test_audio_inference.cpp audio_inference.cpp audio_inference.h
 	$(CXX) $(CFLAGS) $(CXXFLAGS) -UNDEBUG -c $< -o $@
+
+pcm_filter.o: pcm_filter.cpp pcm_filter.h
+	$(CXX) $(CFLAGS) $(CXXFLAGS) -c $< -o $@
+
+# The test substitutes the device calls in microphone.cpp and exercises the real ring buffer.
+tests/test_microphone_stream.o: tests/test_microphone_stream.cpp microphone.cpp microphone.h wav_recording.h pcm_filter.h audio_inference.h third_party/miniaudio/miniaudio.h
+	$(CXX) $(CFLAGS) $(CXXFLAGS) $(RECORDER_FLAGS) -UNDEBUG -c $< -o $@
 
 $(REPLAY): tools/replay_audio.o audio_inference.o microphone.o $(MODEL_OBJECTS)
 ifeq ($(OS), Windows_NT)
@@ -180,6 +198,16 @@ ifeq ($(OS), Windows_NT)
 else
 	mkdir -p "$(BUILD_PATH)"
 	$(CXX) $^ -o $@ $(LDFLAGS)
+endif
+
+$(MICROPHONE_TEST): tests/test_microphone_stream.o wav_recording.o pcm_filter.o audio_inference.o $(MODEL_OBJECTS)
+ifeq ($(OS), Windows_NT)
+	if not exist "$(BUILD_PATH)" mkdir "$(BUILD_PATH)"
+	$(file >microphone_test_link_objects.rsp,$^)
+	$(CXX) @microphone_test_link_objects.rsp -o $@ $(LDFLAGS) $(RECORDER_LIBS)
+else
+	mkdir -p "$(BUILD_PATH)"
+	$(CXX) $^ -o $@ $(LDFLAGS) $(RECORDER_FLAGS) $(RECORDER_LIBS)
 endif
 
 # Run command unit tests
@@ -204,10 +232,12 @@ ifeq ($(OS), Windows_NT)
 	del /Q "$(subst /,\,$(RECORDER))" >nul 2>&1 || exit 0
 	del /Q audio_inference.o microphone.o tools\replay_audio.o tests\test_audio_inference.o replay_link_objects.rsp audio_test_link_objects.rsp >nul 2>&1 || exit 0
 	del /Q "$(subst /,\,$(REPLAY))" "$(subst /,\,$(AUDIO_TEST))" >nul 2>&1 || exit 0
+	del /Q wav_recording.o pcm_filter.o tools\record_mic.o tests\test_microphone_stream.o microphone_test_link_objects.rsp "$(subst /,\,$(MICROPHONE_TEST))" >nul 2>&1 || exit 0
 else
 	rm -f $(COBJECTS)
 	rm -f $(CCOBJECTS)
 	rm -f $(CXXOBJECTS)
 	rm -f "$(RECORDER)"
 	rm -f audio_inference.o microphone.o tools/replay_audio.o tests/test_audio_inference.o "$(REPLAY)" "$(AUDIO_TEST)"
+	rm -f wav_recording.o pcm_filter.o tools/record_mic.o tests/test_microphone_stream.o "$(MICROPHONE_TEST)"
 endif

@@ -1,25 +1,49 @@
 #pragma once
 
-#include <chrono>
-#include <filesystem>
-#include <functional>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <string>
 
-inline constexpr std::chrono::milliseconds kMinRecordingDuration{1};
-inline constexpr std::chrono::milliseconds kMaxRecordingDuration{10000};
+inline constexpr unsigned kMicrophoneSampleRate = 16000;
 
-// Blocks until a complete 16 kHz mono PCM WAV is published at a new path.
-// Returns false with an error message if this call did not publish a recording.
-bool recordMicrophoneToWav(const std::filesystem::path& outputPath,
-                           std::chrono::milliseconds duration,
-                           std::string& error);
+enum class CaptureReadStatus { Ready, Pending, Overrun, DeviceError, Inactive, InvalidArgument };
 
-enum class RecordingAction { Continue, Save, Discard };
-enum class RecordingResult { Saved, SavedAtLimit, Discarded, Failed };
+struct CaptureReadResult {
+    CaptureReadStatus status;
+    std::size_t samples;
+};
 
-// Polls control on the calling thread after the device starts. The callback must not block.
-// Saves on request or at the limit. Discard takes priority. Failed supplies an error message.
-RecordingResult recordMicrophoneToWavUntil(const std::filesystem::path& outputPath,
-                                          std::chrono::milliseconds maxDuration,
-                                          const std::function<RecordingAction()>& control,
-                                          std::string& error);
+const char* captureReadError(CaptureReadStatus status);
+
+// One calling thread owns the device and consumes samples. Miniaudio's callback is the sole producer.
+class MicrophoneCapture {
+public:
+    explicit MicrophoneCapture(std::size_t sliceSamples);
+    ~MicrophoneCapture();
+
+    MicrophoneCapture(const MicrophoneCapture&) = delete;
+    MicrophoneCapture& operator=(const MicrophoneCapture&) = delete;
+
+    // Allocates two slices of queue storage on first start and reuses it on later sessions.
+    bool start(std::string& error);
+
+    // Pending consumes no samples. Ready copies a complete slice into caller-owned storage.
+    CaptureReadStatus tryReadSlice(std::int16_t* destination, std::size_t capacity);
+
+    // The WAV recorder may consume partial slices.
+    CaptureReadResult readAvailable(std::int16_t* destination, std::size_t capacity);
+
+    // Stop discards queued audio. On a healthy shutdown, stopAndDrain preserves up to capacity
+    // samples for the recorder, discarding the rest. Failed shutdown publishes no samples.
+    bool stop(std::string& error);
+    bool stopAndDrain(std::int16_t* destination, std::size_t capacity,
+                      std::size_t& samplesRead, std::string& error);
+
+    std::size_t queuedSamples() const;
+    std::size_t capacitySamples() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
