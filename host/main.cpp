@@ -16,6 +16,7 @@
 
 #include "audio_filter.h"
 #include "audio_inference.h"
+#include "speaker_feedback.h"
 #include "commands.h"
 #include "haptic_link.h" 
 #include "keyboard_input.h"
@@ -324,7 +325,10 @@ int runListening(chrono::milliseconds limit, bool verbose, const string& port) {
                 capture, samples, limit, verbose,
                 [&](bool allowSpace) { return keyboard.read(allowSpace); },
                 [] { return chrono::steady_clock::now(); },
-                [&](Command command) { return link.send(command, verbose); });
+                [&](Command command) {
+                    speaker.speakCommand(command);
+                    return link.send(command, verbose);
+                });
             if (serialFailed) return 1;
             key = sessionKey;
             if (key != Key::Quit && key != Key::Error) {
