@@ -6,7 +6,7 @@ CXX ?= g++
 NAME = app
 BUILD_PATH = ./build
 
-HOST_SOURCES = $(addprefix host/,main.cpp commands.cpp haptic_link.cpp keyboard_input.cpp microphone.cpp audio_filter.cpp audio_inference.cpp)
+HOST_SOURCES = $(addprefix host/,main.cpp commands.cpp haptic_link.cpp keyboard_input.cpp microphone.cpp audio_filter.cpp audio_inference.cpp speaker_feedback.cpp)
 
 CFLAGS += -I. -Ihost -Itools -IEdgeImpulse-AI-Model
 
@@ -147,7 +147,7 @@ endif
 DEPFLAGS = -MMD -MP -MF "$(@:.o=.d)"
 CXX_COMPILE_FLAGS = $(CFLAGS) $(CXXFLAGS)
 
-$(RECORDER_OBJECTS): private CXX_COMPILE_FLAGS = $(CXXFLAGS) -I. -Ihost -Itools -Wall -g -Os $(RECORDER_FLAGS)
+$(HOST_OBJECTS) $(RECORDER_OBJECTS): private CXX_COMPILE_FLAGS = $(CXXFLAGS) -I. -Ihost -Itools -Wall -g -Os $(RECORDER_FLAGS)
 $(TEST_OBJECTS) $(COMMANDS_TEST_SUPPORT) $(HAPTICS_TEST_SUPPORT): private CXX_COMPILE_FLAGS += -UNDEBUG
 $(call objects,tests/test_microphone_stream.cpp): private CXX_COMPILE_FLAGS += $(RECORDER_FLAGS)
 
