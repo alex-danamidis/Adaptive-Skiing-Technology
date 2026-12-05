@@ -86,9 +86,9 @@ objects = $(addprefix $(OBJECT_PATH)/,$(addsuffix .o,$(1)))
 
 MODEL_OBJECTS := $(call objects,$(CSOURCES) $(CXXSOURCES) $(CCSOURCES))
 HOST_OBJECTS := $(call objects,$(HOST_SOURCES))
-RECORDER_OBJECTS := $(call objects,tools/record_mic.cpp tools/wav_recording.cpp host/microphone.cpp)
-REPLAY_OBJECTS := $(call objects,tools/replay_audio.cpp host/audio_inference.cpp host/microphone.cpp)
-TEST_SOURCES := tests/test_audio_inference.cpp tests/test_microphone_stream.cpp tests/test_commands.cpp tests/test_haptics.cpp
+RECORDER_OBJECTS := $(call objects,tools/record_mic.cpp tools/wav_recording.cpp host/microphone.cpp host/audio_filter.cpp)  # NEW: added host/audio_filter.cpp
+REPLAY_OBJECTS := $(call objects,tools/replay_audio.cpp host/audio_inference.cpp host/microphone.cpp host/audio_filter.cpp)  # NEW: added host/audio_filter.cpp
+TEST_SOURCES := tests/test_audio_inference.cpp tests/test_microphone_stream.cpp tests/test_commands.cpp tests/test_haptics.cpp tests/test_audio_filter.cpp  # NEW: added tests/test_audio_filter.cpp
 TEST_OBJECTS := $(call objects,$(TEST_SOURCES))
 
 # These unit tests also compile their implementation files with assertions enabled.
@@ -112,11 +112,12 @@ AUDIO_TEST := $(BUILD_PATH)/test_audio_inference$(EXE_EXT)
 MICROPHONE_TEST := $(BUILD_PATH)/test_microphone_stream$(EXE_EXT)
 COMMANDS_TEST := $(BUILD_PATH)/test_commands.exe
 HAPTICS_TEST := $(BUILD_PATH)/test_haptics.exe
-EXECUTABLES := $(APP) $(RECORDER) $(REPLAY) $(AUDIO_TEST) $(MICROPHONE_TEST) $(COMMANDS_TEST) $(HAPTICS_TEST)
+AUDIO_FILTER_TEST := $(BUILD_PATH)/test_audio_filter$(EXE_EXT)  # NEW
+EXECUTABLES := $(APP) $(RECORDER) $(REPLAY) $(AUDIO_TEST) $(MICROPHONE_TEST) $(COMMANDS_TEST) $(HAPTICS_TEST) $(AUDIO_FILTER_TEST)  # NEW: added $(AUDIO_FILTER_TEST)
 MODEL_EXECUTABLES := $(APP) $(REPLAY) $(AUDIO_TEST) $(MICROPHONE_TEST)
 
 .DEFAULT_GOAL := all
-.PHONY: all app record_mic replay_audio test_audio_inference test_microphone_stream test_commands test_haptics clean
+.PHONY: all app record_mic replay_audio test_audio_inference test_microphone_stream test_commands test_haptics test_audio_filter clean  # NEW: added test_audio_filter
 
 all: app
 app: $(APP)
@@ -134,6 +135,10 @@ test_commands: $(COMMANDS_TEST)
 
 test_haptics: $(HAPTICS_TEST)
 	$(HAPTICS_TEST)
+
+# NEW: run target for the filter unit test
+test_audio_filter: $(AUDIO_FILTER_TEST)
+	$(AUDIO_FILTER_TEST)
 
 # Order-only prerequisites let parallel builds share directories without forcing rebuilds.
 .SECONDEXPANSION:
@@ -174,6 +179,7 @@ $(AUDIO_TEST): $(call objects,tests/test_audio_inference.cpp) $(MODEL_OBJECTS)
 $(MICROPHONE_TEST): $(call objects,tests/test_microphone_stream.cpp tools/wav_recording.cpp host/audio_filter.cpp host/audio_inference.cpp host/keyboard_input.cpp host/commands.cpp host/haptic_link.cpp) $(MODEL_OBJECTS)
 $(COMMANDS_TEST): $(call objects,tests/test_commands.cpp) $(COMMANDS_TEST_SUPPORT)
 $(HAPTICS_TEST): $(call objects,tests/test_haptics.cpp) $(HAPTICS_TEST_SUPPORT)
+$(AUDIO_FILTER_TEST): $(call objects,tests/test_audio_filter.cpp host/audio_filter.cpp)  # NEW
 
 $(APP) $(REPLAY) $(MICROPHONE_TEST): private AUDIO_LINK_FLAGS = $(RECORDER_FLAGS) $(RECORDER_LIBS)
 
@@ -189,7 +195,7 @@ endif
 $(RECORDER): | $(BUILD_PATH)
 	$(CXX) $(RECORDER_FLAGS) $^ -o "$@" $(RECORDER_LIBS)
 
-$(COMMANDS_TEST) $(HAPTICS_TEST): | $(BUILD_PATH)
+$(COMMANDS_TEST) $(HAPTICS_TEST) $(AUDIO_FILTER_TEST): | $(BUILD_PATH)  # NEW: added $(AUDIO_FILTER_TEST)
 	$(CXX) $(CFLAGS) $(CXXFLAGS) -UNDEBUG $^ -o "$@"
 
 # Remove only known outputs. A manifest keeps the Windows command below cmd.exe's length limit.
