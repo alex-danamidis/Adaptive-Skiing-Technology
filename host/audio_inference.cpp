@@ -37,7 +37,7 @@ AudioInferenceResult failure(AudioInferenceError error, int sdkError = 0) {
     return result;
 }
 
-AudioInferenceResult collectScores(const ei_impulse_result_t& sdk, bool allowWarmup) {
+AudioInferenceResult collectScores(const ei_impulse_result_t& sdk, bool warmingUp) {
     AudioInferenceResult result;
     result.dspMicros = sdk.timing.dsp_us;
     result.inferenceMicros = sdk.timing.classification_us;
@@ -52,11 +52,11 @@ AudioInferenceResult collectScores(const ei_impulse_result_t& sdk, bool allowWar
         result.scores[i] = classification.value;
         hasScores |= classification.value > 0.0f;
     }
-    // During warm-up the SDK leaves scores at zero. This export's softmax cannot emit six zeros.
-    if (!hasScores && !allowWarmup) {
+    // This export reports all-zero scores only while filling the first window.
+    if (hasScores == warmingUp) {
         return failure(AudioInferenceError::InvalidScores);
     }
-    result.status = hasScores ? AudioInferenceStatus::Prediction : AudioInferenceStatus::WarmingUp;
+    result.status = warmingUp ? AudioInferenceStatus::WarmingUp : AudioInferenceStatus::Prediction;
     return result;
 }
 

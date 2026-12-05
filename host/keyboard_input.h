@@ -11,6 +11,7 @@ public:
     ~Keyboard();
 
     bool open();
+    // With Space disabled, Space input still extends repeat suppression. Q and input errors are reported.
     Key read(bool allowSpace = true);
     Key discardQueuedSpace();
 

@@ -31,7 +31,7 @@ public:
     // Pending consumes no samples. Ready copies a complete slice into caller-owned storage.
     CaptureReadStatus tryReadSlice(std::int16_t* destination, std::size_t capacity);
 
-    // The WAV recorder may consume partial slices.
+    // Copies up to capacity samples. Pending means no samples were consumed.
     CaptureReadResult readAvailable(std::int16_t* destination, std::size_t capacity);
 
     // Ready means capture is active and no fault is latched, regardless of queue occupancy.

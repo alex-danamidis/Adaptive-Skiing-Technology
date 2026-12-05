@@ -143,6 +143,7 @@ bool replay(const std::vector<std::int16_t>& samples, bool continuous) {
     std::size_t warmup = 0;
     const auto inputSize = continuous ? model.sliceSamples : model.windowSamples;
     std::vector<double> predictionTimes;
+    // Advance both modes by one slice so their predictions align by window-end sample.
     for (std::size_t end = inputSize; end <= samples.size(); end += model.sliceSamples) {
         const auto* input = samples.data() + end - inputSize;
         const auto start = Clock::now();

@@ -1,10 +1,10 @@
-#include "host_keyboard.h"
+#include "keyboard_input.h"
 
-#include <algorithm>
 #include <atomic>
 #include <chrono>
 
 #ifdef _WIN32
+#include <algorithm>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -45,7 +45,7 @@ void handleInterrupt(int) {
 struct Keyboard::Impl {
     bool open();
     ~Impl();
-    Key read(bool allowSpace = true);
+    Key read(bool allowSpace);
     Key discardQueuedSpace();
 
     Clock::time_point acceptSpaceAfter_{};
@@ -226,7 +226,7 @@ Key Keyboard::Impl::read(bool allowSpace) {
 
 Key Keyboard::Impl::discardQueuedSpace() {
 #ifndef _WIN32
-    // Repeats can arrive after the buffered bytes have been consumed.
+    // Wait for quiet because more repeats can arrive after the current buffer is drained.
     acceptSpaceAfter_ = Clock::now() + kMinSpaceQuietPeriod;
 #endif
     return read(false);

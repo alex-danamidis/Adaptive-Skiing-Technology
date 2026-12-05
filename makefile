@@ -6,7 +6,7 @@ CXX ?= g++
 NAME = app
 BUILD_PATH = ./build
 
-HOST_SOURCES = $(addprefix host/,main.cpp commands.cpp haptic_link.cpp host_keyboard.cpp microphone.cpp pcm_filter.cpp audio_inference.cpp)
+HOST_SOURCES = $(addprefix host/,main.cpp commands.cpp haptic_link.cpp keyboard_input.cpp microphone.cpp audio_filter.cpp audio_inference.cpp)
 
 CFLAGS += -I. -Ihost -Itools -IEdgeImpulse-AI-Model
 
@@ -171,7 +171,7 @@ $(RECORDER): $(RECORDER_OBJECTS)
 $(REPLAY): $(REPLAY_OBJECTS) $(MODEL_OBJECTS)
 $(AUDIO_TEST): $(call objects,tests/test_audio_inference.cpp) $(MODEL_OBJECTS)
 # This test includes the app and microphone implementation and links its own device stubs.
-$(MICROPHONE_TEST): $(call objects,tests/test_microphone_stream.cpp tools/wav_recording.cpp host/pcm_filter.cpp host/audio_inference.cpp host/host_keyboard.cpp host/commands.cpp host/haptic_link.cpp) $(MODEL_OBJECTS)
+$(MICROPHONE_TEST): $(call objects,tests/test_microphone_stream.cpp tools/wav_recording.cpp host/audio_filter.cpp host/audio_inference.cpp host/keyboard_input.cpp host/commands.cpp host/haptic_link.cpp) $(MODEL_OBJECTS)
 $(COMMANDS_TEST): $(call objects,tests/test_commands.cpp) $(COMMANDS_TEST_SUPPORT)
 $(HAPTICS_TEST): $(call objects,tests/test_haptics.cpp) $(HAPTICS_TEST_SUPPORT)
 

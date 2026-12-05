@@ -40,6 +40,7 @@ bool captureFrames(std::vector<std::int16_t>& samples, std::chrono::milliseconds
         return false;
     }
 
+    // Give the device extra time to deliver the exact requested frame count.
     const auto deadline = std::chrono::steady_clock::now() + duration + kFixedFrameDeliveryGrace;
     std::size_t captured = 0;
     for (;;) {
@@ -91,7 +92,6 @@ bool hasExpectedWavLayout(const fs::path& path, std::uint32_t payloadSize) {
            std::memcmp(bytes + 36, "data", 4) == 0 && readLittleEndian(bytes + 40, 4) == payloadSize;
 }
 
-// Encode captured PCM to a temporary file and check its integrity before publication.
 bool encodeWav(const fs::path& path, const std::vector<std::int16_t>& samples, std::string& error) {
     const auto config = ma_encoder_config_init(ma_encoding_format_wav, ma_format_s16,
                                                kChannelCount, kSampleRate);
@@ -107,7 +107,7 @@ bool encodeWav(const fs::path& path, const std::vector<std::int16_t>& samples, s
 
     ma_uint64 framesWritten = 0;
     result = ma_encoder_write_pcm_frames(&encoder, samples.data(), samples.size(), &framesWritten);
-    // Finalization patches the RIFF and data sizes and closes the file. It returns no status.
+    // Finalization patches the WAV sizes without returning a status, so verify the file afterward.
     ma_encoder_uninit(&encoder);
     if (result != MA_SUCCESS) {
         return audioFailure(error, "Could not write the WAV audio", result);

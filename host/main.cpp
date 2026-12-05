@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <charconv>
 #include <cstdint>
 #include <iostream>
@@ -10,19 +11,19 @@
 #include <chrono>
 #include <thread>
 #include <string_view>
+#include <system_error>
 
+#include "audio_filter.h"
 #include "audio_inference.h"
 #include "commands.h"
 #include "haptic_link.h" 
-#include "host_keyboard.h"
+#include "keyboard_input.h"
 #include "microphone.h"
-#include "pcm_filter.h"
  
 
 using namespace std;
 namespace fs = std::filesystem;
-HapticLink g_link; 
-
+// The loader expects a little-endian 44-byte header with data immediately after fmt.
 #pragma pack(push, 1)
 struct WavHeader{
     char riff[4];
@@ -40,6 +41,7 @@ struct WavHeader{
     uint32_t data_size;
 };
 #pragma pack(pop)
+static_assert(sizeof(WavHeader) == 44);
 
 bool read_wav_file(const string& path, vector<int16_t>& pcm){
     ifstream wav(path, ifstream::binary);
@@ -55,38 +57,62 @@ bool read_wav_file(const string& path, vector<int16_t>& pcm){
         return false;
     }
 
-    if(strncmp(header.riff, "RIFF", 4) != 0 || strncmp(header.wave, "WAVE", 4) != 0){
-        cerr << "Error: Not a valid RIFF/WAVE file.\n";
+    if(memcmp(header.riff, "RIFF", 4) != 0 || memcmp(header.wave, "WAVE", 4) != 0 ||
+       memcmp(header.fmt_chunk, "fmt ", 4) != 0 || header.length_fmt != 16 ||
+       memcmp(header.data_chunk, "data", 4) != 0){
+        cerr << "Error: Expected a canonical WAV header with fmt followed by data.\n";
         return false;
     }
 
-    if(header.channels != 1 || header.bits_per_sample != 16){
-        cerr << "Error: Only 16-bit mono PCM WAV files are supported (found " << header.channels << " channels, " << header.bits_per_sample << " bits).\n";
+    if(header.format_type != 1 || header.channels != 1 || header.bits_per_sample != 16){
+        cerr << "Error: Only 16-bit mono PCM WAV files are supported.\n";
         return false;
     }
 
-    const auto modelRate = audioModelInfo().sampleRate;
-    if(header.sample_rate != modelRate){
-        cerr << "Warning: Expected sample rate " << modelRate << " Hz, but file is " << header.sample_rate << " Hz.\n";
+    const auto& model = audioModelInfo();
+    if(header.sample_rate != model.sampleRate){
+        cerr << "Error: Expected sample rate " << model.sampleRate << " Hz, but file is " << header.sample_rate << " Hz.\n";
+        return false;
+    }
+    if(header.block_align != sizeof(int16_t) || header.byte_rate != model.sampleRate * sizeof(int16_t)){
+        cerr << "Error: WAV block alignment or byte rate is invalid.\n";
+        return false;
     }
 
+    if(header.data_size == 0){
+        cerr << "Error: WAV has an empty PCM payload.\n";
+        return false;
+    }
     if(header.data_size % sizeof(int16_t) != 0){
         cerr << "Error: WAV has an odd-byte PCM payload.\n";
         return false;
     }
+    const auto expectedSize = static_cast<streamoff>(sizeof(WavHeader)) + header.data_size;
+    if(static_cast<streamoff>(header.overall_size) + 8 != expectedSize){
+        cerr << "Error: WAV RIFF size does not match the declared PCM payload.\n";
+        return false;
+    }
     wav.seekg(0, ios::end);
-    if(wav.tellg() < static_cast<streamoff>(sizeof(WavHeader)) + header.data_size){
+    const auto fileSize = wav.tellg();
+    if(fileSize < expectedSize){
         cerr << "Error: WAV payload is truncated.\n";
         return false;
     }
+    if(fileSize != expectedSize){
+        cerr << "Error: WAV contains data beyond the declared PCM payload.\n";
+        return false;
+    }
     wav.seekg(sizeof(WavHeader), ios::beg);
-    pcm.resize(header.data_size / sizeof(int16_t));
-    if(header.data_size != 0 && !wav.read(reinterpret_cast<char*>(pcm.data()), header.data_size)){
-        cerr << "Error: Could not read the complete WAV payload.\n";
+    const auto sampleCount = static_cast<size_t>(header.data_size / sizeof(int16_t));
+    const auto samplesToRead = min(sampleCount, model.windowSamples);
+    // Read the first model window and leave zeros after short clips.
+    pcm.assign(model.windowSamples, 0);
+    if(!wav.read(reinterpret_cast<char*>(pcm.data()), samplesToRead * sizeof(int16_t))){
+        cerr << "Error: Could not read the WAV model window.\n";
         return false;
     }
 
-    cout << "Loaded " << pcm.size() << " audio samples (" << (float)pcm.size() / header.sample_rate << "s) from " << path << "\n";
+    cout << "Loaded " << sampleCount << " audio samples (" << static_cast<float>(sampleCount) / header.sample_rate << "s) from " << path << "\n";
     return true;
 }
 
@@ -100,21 +126,18 @@ static CommandPrediction selectPrediction(const AudioInferenceResult& result, ve
     return classifyCommand(scores);
 }
 
-void classify_file(const string& file_path, bool verbose=false){
+bool classify_file(const string& file_path, HapticLink& link, bool verbose){
     vector<int16_t> audio_buffer;
     if(!read_wav_file(file_path, audio_buffer)){
         cerr << "Skipping file: " << file_path << "\n";
-        return;
+        return false;
     }
 
-    const auto& model = audioModelInfo();
-    // Match the old signal callback: keep the first window and zero-pad short input.
-    audio_buffer.resize(model.windowSamples, 0);
     const auto result = classifyWindow(audio_buffer.data(), audio_buffer.size());
     if(result.status != AudioInferenceStatus::Prediction){
         cerr << "Error: WAV inference failed (adapter error " << static_cast<int>(result.error)
              << ", SDK status " << result.sdkError << ").\n";
-        return;
+        return false;
     }
 
     vector<CommandPrediction> scores;
@@ -136,13 +159,12 @@ void classify_file(const string& file_path, bool verbose=false){
         cout << left << setw(35) << fs::path(file_path).filename().string() << " -> [" << setw(8) << prediction.label << "] " << fixed << setprecision(1) << (prediction.confidence * 100.0f) << "%\n";
     }
 
-    // check if command was accepted
     if (command == Command::INVALID) {
         cout << "Command rejected.\n";
-    } else {
-        cout << "Command accepted.\n";
-        g_link.send(command); // pass command to haptic module
+        return true;
     }
+    cout << "Command accepted.\n";
+    return link.send(command) != HapticLink::SendResult::Failed;
 }
 
 namespace {
@@ -156,6 +178,7 @@ Command liveCommandEvent(const CommandPrediction& prediction, Command& previous,
     }
     if (command == Command::INVALID) {
         if (verbose) cout << "Rejected\n" << flush;
+        // A rejected prediction rearms the previous command.
         previous = Command::INVALID;
         return Command::INVALID;
     }
@@ -163,17 +186,17 @@ Command liveCommandEvent(const CommandPrediction& prediction, Command& previous,
         if (verbose) cout << "Duplicate\n" << flush;
         return Command::INVALID;
     }
-    // Remember the event even if the link drops it during cooldown.
+    // Remember the event so the same prediction cannot retry after cooldown.
     previous = command;
     if (verbose) cout << "Accepted\n" << flush;
     return command;
 }
 
-// The input and clock are supplied by the host loop so session boundaries can be tested without a terminal.
+// Inject input and time for session tests.
 template<class ReadKey, class Now>
 Key listenSession(MicrophoneCapture& capture, vector<int16_t>& samples, chrono::milliseconds limit,
                    HapticLink& dryRunLink, bool verbose, ReadKey readKey, Now now) {
-    PcmFilter filter;
+    AudioFilter filter;
     filter.reset();
     string error;
     if (!beginContinuousSession()) {
@@ -242,6 +265,7 @@ Key listenSession(MicrophoneCapture& capture, vector<int16_t>& samples, chrono::
         if (result.status == AudioInferenceStatus::Prediction) {
             const auto command = liveCommandEvent(selectPrediction(result, scores), previous, verbose);
             if (command != Command::INVALID) {
+                // Verbose output can block. Recheck session state before dispatch.
                 if (!pollActive() || !captureHealthy()) {
                     break;
                 }
@@ -306,7 +330,7 @@ int runListening(chrono::milliseconds limit, bool verbose) {
 int main(int argc, char **argv) {
     string target_path = "";
     string port = "";
-    bool is_directory = false;
+    bool directoryRequested = false;
     bool listen = false;
     bool verbose = false;
     bool fileModeRequested = false;
@@ -315,29 +339,19 @@ int main(int argc, char **argv) {
     chrono::milliseconds sessionLimit{10000};
 
     for(int i = 1; i < argc; i++){
-        if((strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--file") == 0)){
-            if(i + 1 < argc){
-                target_path = argv[++i];
-                is_directory = false;
-                fileModeRequested = true;
-            }
-            else{
-                cerr << "Error: " << argv[i] << " requires a file path.\n";
+        const string_view arg = argv[i];
+        const bool directoryOption = arg == "-d" || arg == "--dir";
+        if(directoryOption || arg == "-f" || arg == "--file"){
+            if(i + 1 == argc){
+                cerr << "Error: " << arg << " requires a "
+                     << (directoryOption ? "directory" : "file") << " path.\n";
                 return 1;
             }
-        }
-        else if(strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--dir") == 0){
-            if(i + 1 < argc){
-                target_path = argv[++i];
-                is_directory = true;
-                fileModeRequested = true;
-            }
-            else{
-                cerr << "Error: " << argv[i] << " requires a directory path.\n";
-                return 1;
-            }
-        }else if(strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--port") == 0){
-            if(i + 1 < argc && string_view(argv[i + 1]) != "--listen"){
+            target_path = argv[++i];
+            directoryRequested = directoryOption;
+            fileModeRequested = true;
+        }else if(arg == "-p" || arg == "--port"){
+            if(i + 1 < argc && argv[i + 1][0] != '\0' && string_view(argv[i + 1]) != "--listen"){
                 port = argv[++i];
                 fileModeRequested = true;
             }
@@ -345,11 +359,11 @@ int main(int argc, char **argv) {
                 cerr << "Error: " << argv[i] << " requires a serial port (e.g. /dev/ttyACM0 or COM5).\n";
                 return 1;
             }
-        }else if(string_view(argv[i]) == "--listen"){
+        }else if(arg == "--listen"){
             listen = true;
-        }else if(string_view(argv[i]) == "--verbose"){
+        }else if(arg == "--verbose"){
             verbose = true;
-        }else if(string_view(argv[i]) == "--session-ms"){
+        }else if(arg == "--session-ms"){
             if(i + 1 == argc || hasSessionLimit){
                 cerr << "Error: Use --session-ms once with a positive integer.\n";
                 return 1;
@@ -394,41 +408,51 @@ int main(int argc, char **argv) {
         cerr << " Live listening: " << argv[0] << " --listen [--session-ms 10000] [--verbose]\n";
         cerr << "   --verbose shows predictions, command decisions, and cooldown diagnostics.\n";
         cerr << "Example:\n"; 
-        cerr << " " << argv[0] << " -f samples/stop_01.wav\n";
-        cerr << " " << argv[0] << " -d wavSamples/\n";
+        cerr << " " << argv[0] << " -f testWavs/goSampleTrained.wav\n";
+        cerr << " " << argv[0] << " -d testWavs/\n";
         return 1;
     }
 
-    if(!fs::exists(target_path)){
-        cerr << "Error: Path does not exist: " << target_path << "\n";
+    std::error_code pathError;
+    const auto targetStatus = fs::status(target_path, pathError);
+    const bool targetIsDirectory = fs::is_directory(targetStatus);
+    if(pathError || (!targetIsDirectory && (directoryRequested || !fs::is_regular_file(targetStatus)))){
+        cerr << "Error: Could not use " << target_path << " as "
+             << (directoryRequested ? "a WAV directory" : "a WAV file or directory") << ".";
+        if(pathError) cerr << " " << pathError.message();
+        cerr << '\n';
         return 1;
     }
-    if(fs::is_directory(target_path)){
-        is_directory = true;
+    HapticLink link;
+    if(!port.empty() && !link.open(port)){
+        return 1;
     }
-    if(!port.empty()){
-        if(!g_link.open(port)){
-            cerr << "Continuing in dry-run mode (no bracelets).\n";
+    if(!targetIsDirectory){
+        return classify_file(target_path, link, true) ? 0 : 1;
+    }
+
+    cout << "\nProcessing Directory: " << target_path << "\n";
+    link.setCooldownMs(0);
+    size_t processed = 0;
+    size_t failed = 0;
+    for(fs::directory_iterator entry(target_path, pathError), end; !pathError && entry != end;
+        entry.increment(pathError)){
+        if(entry->path().extension() != ".wav") continue;
+        std::error_code entryError;
+        const bool regularFile = entry->is_regular_file(entryError);
+        if(entryError){
+            cerr << "Error: Could not inspect " << entry->path() << ": " << entryError.message() << '\n';
+            ++failed;
+        } else if(regularFile){
+            if(classify_file(entry->path().string(), link, false)) ++processed;
+            else ++failed;
+            if(link.isOpen()) std::this_thread::sleep_for(std::chrono::milliseconds(2000));
         }
     }
-    if(is_directory){
-        cout << "\nProcessing Directory: " << target_path << "\n";
-        g_link.setCooldownMs(0);
-        int count = 0;
-        for(const auto& entry : fs::directory_iterator(target_path)){
-            if(entry.is_regular_file() && entry.path().extension() == ".wav"){
-                classify_file(entry.path().string(), false);
-                count++;
-                if(g_link.isOpen()){
-                    std::this_thread::sleep_for(std::chrono::milliseconds(2000));
-                }
-            }
-            
-        }
-        cout << "\nCompleted processing " << count << " files.\n";
+    if(pathError){
+        cerr << "Error: Could not enumerate " << target_path << ": " << pathError.message() << '\n';
     }
-    else{
-        classify_file(target_path, true);
-    }
-    return 0;
+    cout << "\nCompleted processing " << processed << " files.\n";
+    if(failed != 0) cerr << "Failed to process " << failed << " WAV file(s).\n";
+    return pathError || failed != 0 ? 1 : 0;
 }

@@ -1,6 +1,5 @@
 #include "commands.h"
 
-// function to find the highest confidence prediction
 CommandPrediction classifyCommand(const std::vector<CommandPrediction>& scores) {
     CommandPrediction prediction = {"", 0.0f};
 
@@ -14,9 +13,8 @@ CommandPrediction classifyCommand(const std::vector<CommandPrediction>& scores) 
     return prediction;
 }
 
-// function to validate/standardize the prediction
 Command validateCommand(const CommandPrediction& prediction) {
-    const float confidence_threshold = 0.75; // tentative threshold, can adjust as model gets better
+    const float confidence_threshold = 0.75f;
 
     if (prediction.confidence < confidence_threshold) {
         return Command::INVALID;

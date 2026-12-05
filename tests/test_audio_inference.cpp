@@ -61,6 +61,23 @@ int main() {
     assert(classifySlice(quiet.data(), model.sliceSamples).status == AudioInferenceStatus::WarmingUp);
     endContinuousSession();
 
+    // Reject scores before the first full window and all-zero scores once it is due.
+    ei_impulse_result_t unexpected{};
+    for (std::size_t i = 0; i < model.labels.size(); ++i) {
+        unexpected.classification[i].label = model.labels[i];
+    }
+    unexpected.classification[0].value = 1.0f;
+    assert(beginContinuousSession());
+    assert(completeSlice(EI_IMPULSE_OK, unexpected).error == AudioInferenceError::InvalidScores);
+    assert(classifySlice(quiet.data(), model.sliceSamples).error == AudioInferenceError::InvalidSession);
+    unexpected.classification[0].value = 0.0f;
+    assert(beginContinuousSession());
+    for (std::size_t i = 1; i < model.slicesPerWindow; ++i) {
+        assert(completeSlice(EI_IMPULSE_OK, unexpected).status == AudioInferenceStatus::WarmingUp);
+    }
+    assert(completeSlice(EI_IMPULSE_OK, unexpected).error == AudioInferenceError::InvalidScores);
+    assert(classifySlice(quiet.data(), model.sliceSamples).error == AudioInferenceError::InvalidSession);
+
     std::cout << "Audio inference tests passed. Native predictions start on slice "
               << model.slicesPerWindow << ".\n";
 }

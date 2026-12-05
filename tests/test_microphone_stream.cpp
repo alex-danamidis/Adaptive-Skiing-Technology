@@ -1,5 +1,5 @@
+#include "audio_filter.h"
 #include "audio_inference.h"
-#include "pcm_filter.h"
 #include "wav_recording.h"
 
 #define MA_NO_NULL
@@ -117,6 +117,19 @@ void testDeviceUninit(ma_device* device) {
         stub->started = false;
     }
 }
+
+AudioInferenceResult classifySessionTestSlice(const std::int16_t* samples, std::size_t count) {
+    auto result = classifySlice(samples, count);
+    // Keep real warm-up and errors while making dispatch independent of model accuracy.
+    if (result.status == AudioInferenceStatus::Prediction) {
+        const auto& labels = audioModelInfo().labels;
+        const auto go = std::find(labels.begin(), labels.end(), std::string_view("go"));
+        assert(go != labels.end());
+        result.scores.fill(0.0f);
+        result.scores[go - labels.begin()] = 1.0f;
+    }
+    return result;
+}
 } // namespace
 
 // Exercise the production capture logic and Miniaudio ring, replacing only the device calls.
@@ -134,7 +147,9 @@ void testDeviceUninit(ma_device* device) {
 
 // Exercise the app's session loop with scripted input while keeping the test's own entry point.
 #define main astApplicationMain
+#define classifySlice classifySessionTestSlice
 #include "../host/main.cpp"
+#undef classifySlice
 #undef main
 
 namespace {
@@ -220,7 +235,7 @@ void testFilter() {
     const std::array<std::int16_t, 4> original{std::numeric_limits<std::int16_t>::min(), 0, -37,
                                                std::numeric_limits<std::int16_t>::max()};
     auto samples = original;
-    PcmFilter filter;
+    AudioFilter filter;
     filter.reset();
     filter.process(samples.data(), samples.size());
     filter.reset();
@@ -296,6 +311,11 @@ void testWavRecorder() {
     }
     assert(recordMicrophoneToWav(fixed, 333ms, error));
     checkWav(fixed, {stub->firstBatch.begin(), stub->firstBatch.begin() + 5328});
+    std::vector<std::int16_t> window;
+    assert(read_wav_file(fixed.string(), window));
+    assert(window.size() == audioModelInfo().windowSamples);
+    assert(std::equal(window.begin(), window.begin() + 5328, stub->firstBatch.begin()));
+    assert(std::all_of(window.begin() + 5328, window.end(), [](auto sample) { return sample == 0; }));
     assert(!recordMicrophoneToWav(fixed, 333ms, error));
     checkWav(fixed, {stub->firstBatch.begin(), stub->firstBatch.begin() + 5328});
 
@@ -318,6 +338,7 @@ void testWavRecorder() {
 }
 
 void testLiveCommands(bool verbose) {
+    using Result = HapticLink::SendResult;
     vector<CommandPrediction> scores;
     AudioInferenceResult result;
     result.scores[0] = result.scores[1] = 0.75f;
@@ -333,14 +354,19 @@ void testLiveCommands(bool verbose) {
     auto previous = Command::INVALID;
     const CommandPrediction left{"left", 0.75f}, right{"right", 0.90f}, stop{"stop", 0.90f};
 
-    assert(liveCommandEvent(left, previous, verbose) == Command::LEFT && link.send(Command::LEFT, verbose));
+    assert(liveCommandEvent(left, previous, verbose) == Command::LEFT);
+    assert(link.send(Command::LEFT, verbose) == Result::Success);
     assert(liveCommandEvent(left, previous, verbose) == Command::INVALID);
-    assert(liveCommandEvent(right, previous, verbose) == Command::RIGHT && !link.send(Command::RIGHT, verbose));
+    assert(liveCommandEvent(right, previous, verbose) == Command::RIGHT);
+    assert(link.send(Command::RIGHT, verbose) == Result::Suppressed);
     assert(liveCommandEvent(right, previous, verbose) == Command::INVALID);
-    assert(liveCommandEvent(stop, previous, verbose) == Command::STOP && link.send(Command::STOP, verbose));
+    assert(liveCommandEvent(stop, previous, verbose) == Command::STOP);
+    assert(link.send(Command::STOP, verbose) == Result::Success);
     assert(liveCommandEvent(stop, previous, verbose) == Command::INVALID);
-    assert(liveCommandEvent(left, previous, verbose) == Command::LEFT && !link.send(Command::LEFT, verbose));
-    link.setCooldownMs(0); // Simulate the cooldown having elapsed without sleeping.
+    assert(liveCommandEvent(left, previous, verbose) == Command::LEFT);
+    assert(link.send(Command::LEFT, verbose) == Result::Suppressed);
+    // Disable cooldown to verify the blocked prediction stays a duplicate.
+    link.setCooldownMs(0);
     assert(liveCommandEvent(left, previous, verbose) == Command::INVALID);
 
     for (const CommandPrediction& rejected : {CommandPrediction{"left", 0.74f}, {"noise", 0.99f},
@@ -372,7 +398,7 @@ void testListeningSession(bool verbose) {
     const auto firstPredictionPoll = model.slicesPerWindow * pollsPerSlice;
     HapticLink link;
     link.setCooldownMs(60000);
-    // Each interruption is tested after inference and again immediately before dispatch.
+    // Test Space, Q, deadline, and capture fault both after inference and before dispatch.
     const std::pair<Finish, unsigned> scenarios[] = {
              {Finish::Space, firstPredictionPoll}, {Finish::Quit, firstPredictionPoll},
              {Finish::Deadline, firstPredictionPoll}, {Finish::Fault, firstPredictionPoll},
@@ -457,7 +483,7 @@ int runLiveSmokeTest() {
 
     MicrophoneCapture capture(model.sliceSamples);
     std::vector<std::int16_t> samples(model.sliceSamples);
-    PcmFilter filter;
+    AudioFilter filter;
     filter.reset();
     std::string error;
     if (!capture.start(error)) {

@@ -60,7 +60,7 @@ struct MicrophoneCapture::Impl {
             self.latchFault(CaptureReadStatus::DeviceError);
             return;
         }
-        // Only the reader can change free space now, and it can only increase it.
+        // Only the reader can change free space before this callback commits, and it can only free more.
         if (frames > ma_pcm_rb_available_write(&self.ring)) {
             self.latchFault(CaptureReadStatus::Overrun);
             return;
@@ -142,26 +142,18 @@ struct MicrophoneCapture::Impl {
             return {before, 0};
         }
         const auto result = read(destination, capacity, exact);
+        // A fault during the copy makes those samples unusable.
         const auto after = status();
         return after == CaptureReadStatus::Ready ? result : CaptureReadResult{after, 0};
     }
 
     bool closeDevice(std::string& error) {
-        if (!deviceOpen) {
-            return true;
-        }
         stopRequested.store(true, std::memory_order_release);
         const auto result = ma_device_stop(&device);
         // Uninitialize even on a stop error, before the caller can reset the queue.
         ma_device_uninit(&device);
         deviceOpen = false;
         return result == MA_SUCCESS || audioFailure(error, "Could not stop microphone capture", result);
-    }
-
-    void resetQueue() {
-        if (ringInitialized) {
-            ma_pcm_rb_reset(&ring);
-        }
     }
 };
 
@@ -200,7 +192,7 @@ bool MicrophoneCapture::start(std::string& error) {
         }
         impl_->ringInitialized = true;
     }
-    impl_->resetQueue();
+    ma_pcm_rb_reset(&impl_->ring);
     impl_->fault.store(CaptureReadStatus::Ready, std::memory_order_relaxed);
     impl_->stopRequested.store(false, std::memory_order_relaxed);
 
@@ -220,7 +212,7 @@ bool MicrophoneCapture::start(std::string& error) {
     if (result != MA_SUCCESS) {
         impl_->stopRequested.store(true, std::memory_order_release);
         ma_device_uninit(&impl_->device);
-        impl_->resetQueue();
+        ma_pcm_rb_reset(&impl_->ring);
         return audioFailure(error, "Could not start microphone capture", result);
     }
     impl_->deviceOpen = true;
@@ -251,7 +243,7 @@ bool MicrophoneCapture::stop(std::string& error) {
     const bool stopped = impl_->closeDevice(error);
     // Uninitialization quiesces the callback before the final fault check and queue reset.
     const auto status = before == CaptureReadStatus::Ready ? impl_->fault.load(std::memory_order_acquire) : before;
-    impl_->resetQueue();
+    ma_pcm_rb_reset(&impl_->ring);
     if (stopped && status != CaptureReadStatus::Ready) {
         error = captureReadError(status);
     }

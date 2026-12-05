@@ -1,7 +1,9 @@
 #include "haptic_link.h"
 
+#include <cerrno>
 #include <chrono>
 #include <iostream>
+#include <system_error>
 #include <thread>
 
 #ifdef _WIN32
@@ -22,7 +24,7 @@ char commandToByte(Command cmd) {
     }
 }
 
-const char* commandName(Command cmd) {
+static const char* commandName(Command cmd) {
     switch (cmd) {
         case Command::LEFT:  return "LEFT";
         case Command::RIGHT: return "RIGHT";
@@ -35,40 +37,78 @@ const char* commandName(Command cmd) {
 bool HapticLink::open(const std::string& port) {
     close();
 #ifdef _WIN32
+    const auto reportFailure = [&](const char* operation) {
+        const auto code = GetLastError();
+        const std::error_code error(static_cast<int>(code), std::system_category());
+        std::cerr << "[haptic] could not " << operation << " " << port << ": " << error.message() << '\n';
+    };
     std::string path = port;
     if (path.rfind("\\\\.\\", 0) != 0) path = "\\\\.\\" + path;
     HANDLE h = CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
                            OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
-        std::cerr << "[haptic] could not open " << port << "\n";
+        reportFailure("open");
         return false;
     }
     DCB dcb = {};
     dcb.DCBlength = sizeof(dcb);
-    if (!GetCommState(h, &dcb)) { CloseHandle(h); return false; }
+    if (!GetCommState(h, &dcb)) {
+        reportFailure("read settings for");
+        CloseHandle(h);
+        return false;
+    }
     dcb.BaudRate = CBR_115200;
     dcb.ByteSize = 8;
     dcb.Parity   = NOPARITY;
     dcb.StopBits = ONESTOPBIT;
-    if (!SetCommState(h, &dcb)) { CloseHandle(h); return false; }
+    dcb.fBinary = TRUE;
+    dcb.fParity = FALSE;
+    dcb.fOutX = FALSE;
+    dcb.fInX = FALSE;
+    dcb.fOutxCtsFlow = FALSE;
+    dcb.fOutxDsrFlow = FALSE;
+    if (!SetCommState(h, &dcb)) {
+        reportFailure("set serial settings for");
+        CloseHandle(h);
+        return false;
+    }
     COMMTIMEOUTS to = {};
     to.WriteTotalTimeoutConstant = 200;
-    SetCommTimeouts(h, &to);
+    if (!SetCommTimeouts(h, &to)) {
+        reportFailure("set serial timeouts for");
+        CloseHandle(h);
+        return false;
+    }
     handle_ = reinterpret_cast<intptr_t>(h);
 #else
+    const auto reportFailure = [&](const char* operation) {
+        const std::error_code error(errno, std::generic_category());
+        std::cerr << "[haptic] could not " << operation << " " << port << ": " << error.message() << '\n';
+    };
     int fd = ::open(port.c_str(), O_RDWR | O_NOCTTY);
     if (fd < 0) {
-        std::cerr << "[haptic] could not open " << port << "\n";
+        reportFailure("open");
         return false;
     }
     termios tty = {};
-    if (tcgetattr(fd, &tty) != 0) { ::close(fd); return false; }
+    if (tcgetattr(fd, &tty) != 0) {
+        reportFailure("read settings for");
+        ::close(fd);
+        return false;
+    }
     cfmakeraw(&tty);
-    cfsetispeed(&tty, B115200);
-    cfsetospeed(&tty, B115200);
     tty.c_cflag |= (CLOCAL | CREAD);
     tty.c_cflag &= ~(CSTOPB | PARENB);
-    if (tcsetattr(fd, TCSANOW, &tty) != 0) { ::close(fd); return false; }
+#ifdef CRTSCTS
+    tty.c_cflag &= ~CRTSCTS;
+#endif
+    tty.c_iflag &= ~(IXON | IXOFF | IXANY);
+    if (cfsetispeed(&tty, B115200) != 0 || cfsetospeed(&tty, B115200) != 0 ||
+        tcsetattr(fd, TCSANOW, &tty) != 0) {
+        reportFailure("set serial settings for");
+        ::close(fd);
+        return false;
+    }
     handle_ = fd;
 #endif
     std::this_thread::sleep_for(std::chrono::seconds(2));
@@ -86,18 +126,17 @@ void HapticLink::close() {
     handle_ = kInvalid;
 }
 
-bool HapticLink::send(Command cmd, bool showCooldown) {
+HapticLink::SendResult HapticLink::send(Command cmd, bool showCooldown) {
     const char byte = commandToByte(cmd);
-    if (byte == 0) return false; //nothing to send
+    if (byte == 0) return SendResult::Failed;
 
     const auto now = std::chrono::steady_clock::now();
     if (has_last_ && cmd != Command::STOP) {
-        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_sent_).count();
-        if (ms < static_cast<long long>(cooldown_ms_)) {
+        if (now - last_sent_ < std::chrono::milliseconds(cooldown_ms_)) {
             if (showCooldown) {
                 std::cout << "[haptic] " << commandName(cmd) << " suppressed (cooldown)\n";
             }
-            return false;
+            return SendResult::Suppressed;
         }
     }
 
@@ -111,10 +150,14 @@ bool HapticLink::send(Command cmd, bool showCooldown) {
 #else
         ok = ::write(static_cast<int>(handle_), &byte, 1) == 1;
 #endif
-        if (!ok) { std::cerr << "[haptic] write failed\n"; return false; }
+        if (!ok) {
+            std::cerr << "[haptic] serial write failed for " << commandName(cmd) << '\n';
+            return SendResult::Failed;
+        }
         std::cout << "[haptic] sent " << commandName(cmd) << " -> '" << byte << "'\n";
     }
+    // A successful STOP starts a new cooldown even though it bypasses the check.
     has_last_ = true;
     last_sent_ = now;
-    return true;
+    return SendResult::Success;
 }

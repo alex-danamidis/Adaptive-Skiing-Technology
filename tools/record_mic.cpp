@@ -12,7 +12,7 @@ int main(int argc, char** argv) {
         printUsage(std::cout);
         return 0;
     }
-    if ((argc != 2 && argc != 4) || std::string_view(argv[1]) == "--interactive" ||
+    if ((argc != 2 && argc != 4) || argv[1][0] == '-' ||
         (argc == 4 && std::string_view(argv[2]) != "--duration-ms")) {
         printUsage(std::cerr);
         return 2;

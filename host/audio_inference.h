@@ -35,7 +35,8 @@ const AudioModelInfo& audioModelInfo();
 bool beginContinuousSession();
 void endContinuousSession();
 
-// PCM is borrowed for the call. Invalid input does not advance the session.
+// Feed consecutive slices from one session. PCM is borrowed for the call.
+// Invalid input does not advance warm-up.
 // An SDK failure or invalid scores ends the session, which must be begun again.
 AudioInferenceResult classifySlice(const std::int16_t* samples, std::size_t count);
 
