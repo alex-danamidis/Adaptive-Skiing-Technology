@@ -19,7 +19,7 @@ Use C++17 and GNU Make 4.x from the repository root. Binaries go in `build/`.
 ./build/app -d testWavs
 ```
 
-Allow microphone access and use an interactive terminal. Tap Space to start or stop listening and Q or Ctrl+C to exit. Sessions default to 10 seconds. `--verbose` shows predictions and command decisions. Live mode is dry-run only. The current model can predict GO with high confidence on silence.
+Allow microphone access and use an interactive terminal. Tap Space to start or stop listening and Q or Ctrl+C to exit. Sessions default to 10 seconds. `--verbose` shows predictions and command decisions. Live mode defaults to dry run. Physical live output is for isolated bench testing only. The current model can predict GO with high confidence on silence.
 
 WAV mode accepts canonical 16 kHz mono PCM16. It runs dry unless you specify `-p PORT`.
 
@@ -48,6 +48,7 @@ pio run -d instructor -e esp32-s3 -t upload --upload-port COM5
 pio run -d wrists -e esp32-s3 -t upload --upload-port COM6
 pio device monitor --port COM6 --baud 115200
 .\build\app.exe -f testWavs\goSampleTrained.wav -p COM5
+.\build\app.exe --listen --port COM5
 ```
 
 Keep the skier monitor open in a separate terminal and close any instructor monitor before running the app. Look for `START` on the skier monitor, then check vibration separately.

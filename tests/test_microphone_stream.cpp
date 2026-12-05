@@ -390,7 +390,7 @@ void testLiveCommands(bool verbose) {
 }
 
 void testListeningSession(bool verbose) {
-    enum class Finish { Space, Quit, Deadline, Fault, InferenceError, Mapped, Cooldown };
+    enum class Finish { Space, Quit, Deadline, Fault, InferenceError, Mapped, Cooldown, SerialError };
     const auto& model = audioModelInfo();
     MicrophoneCapture capture(model.sliceSamples);
     std::vector<std::int16_t> samples(model.sliceSamples);
@@ -407,7 +407,8 @@ void testListeningSession(bool verbose) {
              {Finish::InferenceError, firstPredictionPoll - 1},
              {Finish::Quit, pollsPerSlice + 1},
              {Finish::Mapped, firstPredictionPoll + 2},
-             {Finish::Cooldown, firstPredictionPoll + 2}};
+             {Finish::Cooldown, firstPredictionPoll + 2},
+             {Finish::SerialError, firstPredictionPoll + 2}};
     for (const auto& scenario : scenarios) {
         const auto [finish, finishPoll] = scenario;
         auto simulatedNow = Clock::time_point{};
@@ -418,7 +419,8 @@ void testListeningSession(bool verbose) {
         auto* original = std::cout.rdbuf(log.rdbuf());
         auto* originalErrors = std::cerr.rdbuf(errors.rdbuf());
         unsigned polls = 0;
-        const auto key = listenSession(capture, samples, 10s, link, verbose, [&](bool allowSpace) {
+        unsigned dispatches = 0;
+        const auto [key, serialFailed] = listenSession(capture, samples, 10s, verbose, [&](bool allowSpace) {
             if (!allowSpace) {
                 return Key::None;
             }
@@ -435,6 +437,7 @@ void testListeningSession(bool verbose) {
                         endContinuousSession();
                         return Key::None;
                     case Finish::Mapped:
+                    case Finish::SerialError:
                     case Finish::Cooldown: return Key::Quit;
                 }
             }
@@ -442,7 +445,10 @@ void testListeningSession(bool verbose) {
                 stub->feed(samples);
             }
             return Key::None;
-        }, [&] { return simulatedNow; });
+        }, [&] { return simulatedNow; }, [&](Command command) {
+            ++dispatches;
+            return finish == Finish::SerialError ? HapticLink::SendResult::Failed : link.send(command, verbose);
+        });
         std::cout.rdbuf(original);
         std::cout.flags(flags);
         std::cout.precision(precision);
@@ -452,9 +458,13 @@ void testListeningSession(bool verbose) {
         assert((log.str().find("(dry run)") != std::string::npos) == (finish == Finish::Mapped));
         assert((log.str().find("suppressed (cooldown)") != std::string::npos) ==
                (verbose && finish == Finish::Cooldown));
-        assert(errors.str().empty() == (finish != Finish::Fault && finish != Finish::InferenceError));
+        assert(serialFailed == (finish == Finish::SerialError));
+        assert((errors.str().find("Serial dispatch failed.") != std::string::npos) == serialFailed);
+        const bool dispatched = finish == Finish::Mapped || finish == Finish::Cooldown || serialFailed;
+        assert(dispatches == (dispatched ? 1u : 0u));
+        assert(errors.str().empty() == (finish != Finish::Fault && finish != Finish::InferenceError && !serialFailed));
         assert(key == (finish == Finish::Space ? Key::Space :
-                       finish == Finish::Deadline || finish == Finish::Fault || finish == Finish::InferenceError
+                       finish == Finish::Deadline || finish == Finish::Fault || finish == Finish::InferenceError || serialFailed
                            ? Key::None : Key::Quit));
         assert(stub->device == nullptr && capture.queuedSamples() == 0);
         assert(classifySlice(samples.data(), samples.size()).error == AudioInferenceError::InvalidSession);
@@ -463,14 +473,15 @@ void testListeningSession(bool verbose) {
     auto simulatedNow = Clock::time_point{};
     std::ostringstream errors;
     auto* original = std::cerr.rdbuf(errors.rdbuf());
-    const auto key = listenSession(capture, samples, 10s, link, verbose, [&](bool allowSpace) {
+    const auto [key, serialFailed] = listenSession(capture, samples, 10s, verbose, [&](bool allowSpace) {
         if (allowSpace) {
             simulatedNow += 2s;
         }
         return Key::None;
-    }, [&] { return simulatedNow; });
+    }, [&] { return simulatedNow; }, [&](Command command) { return link.send(command, verbose); });
     std::cerr.rdbuf(original);
-    assert(key == Key::None && errors.str().find("No complete microphone slice") != std::string::npos);
+    assert(key == Key::None && !serialFailed &&
+           errors.str().find("No complete microphone slice") != std::string::npos);
     assert(stub->device == nullptr && capture.queuedSamples() == 0);
 }
 

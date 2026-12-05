@@ -34,7 +34,7 @@ static const char* commandName(Command cmd) {
     }
 }
 
-bool HapticLink::open(const std::string& port) {
+bool HapticLink::open(const std::string& port, [[maybe_unused]] bool nonblocking) {
     close();
 #ifdef _WIN32
     const auto reportFailure = [&](const char* operation) {
@@ -85,7 +85,8 @@ bool HapticLink::open(const std::string& port) {
         const std::error_code error(errno, std::generic_category());
         std::cerr << "[haptic] could not " << operation << " " << port << ": " << error.message() << '\n';
     };
-    int fd = ::open(port.c_str(), O_RDWR | O_NOCTTY);
+    const int flags = O_RDWR | O_NOCTTY | (nonblocking ? O_NONBLOCK : 0);
+    int fd = ::open(port.c_str(), flags);
     if (fd < 0) {
         reportFailure("open");
         return false;

@@ -12,6 +12,7 @@
 #include <thread>
 #include <string_view>
 #include <system_error>
+#include <utility>
 
 #include "audio_filter.h"
 #include "audio_inference.h"
@@ -192,21 +193,21 @@ Command liveCommandEvent(const CommandPrediction& prediction, Command& previous,
     return command;
 }
 
-// Inject input and time for session tests.
-template<class ReadKey, class Now>
-Key listenSession(MicrophoneCapture& capture, vector<int16_t>& samples, chrono::milliseconds limit,
-                   HapticLink& dryRunLink, bool verbose, ReadKey readKey, Now now) {
+// Inject input, time, and dispatch for session tests.
+template<class ReadKey, class Now, class Send>
+pair<Key, bool> listenSession(MicrophoneCapture& capture, vector<int16_t>& samples,
+                              chrono::milliseconds limit, bool verbose, ReadKey readKey, Now now, Send send) {
     AudioFilter filter;
     filter.reset();
     string error;
     if (!beginContinuousSession()) {
         cerr << "Could not initialize continuous inference.\n";
-        return Key::None;
+        return {Key::None, false};
     }
     if (!capture.start(error)) {
         endContinuousSession();
         cerr << error << '\n';
-        return Key::None;
+        return {Key::None, false};
     }
 
     const auto started = now();
@@ -215,6 +216,7 @@ Key listenSession(MicrophoneCapture& capture, vector<int16_t>& samples, chrono::
     auto previous = Command::INVALID;
     Key key = readKey(false); // Ignore Space queued during startup, while still observing Q.
     bool expired = false;
+    bool serialFailed = false;
     const auto pollActive = [&] {
         key = readKey(true);
         expired = chrono::duration_cast<chrono::milliseconds>(now() - started) >= limit;
@@ -269,7 +271,11 @@ Key listenSession(MicrophoneCapture& capture, vector<int16_t>& samples, chrono::
                 if (!pollActive() || !captureHealthy()) {
                     break;
                 }
-                dryRunLink.send(command, verbose);
+                if (send(command) == HapticLink::SendResult::Failed) {
+                    error = "Serial dispatch failed.";
+                    serialFailed = true;
+                    break;
+                }
                 cout << flush;
             }
         }
@@ -285,15 +291,20 @@ Key listenSession(MicrophoneCapture& capture, vector<int16_t>& samples, chrono::
     } else if (key == Key::Space) {
         cout << "Listening stopped.\n";
     }
-    return key;
+    return {key, serialFailed};
 }
 
-int runListening(chrono::milliseconds limit, bool verbose) {
+int runListening(chrono::milliseconds limit, bool verbose, const string& port) {
     const auto& model = audioModelInfo();
     if (model.sampleRate != kMicrophoneSampleRate) {
         cerr << "The microphone and model sample rates differ.\n";
         return 1;
     }
+    HapticLink link; // Keep the port and cooldown across sessions.
+    if (!port.empty() && !link.open(port, true)) {
+        return 1;
+    }
+
     Keyboard keyboard;
     if (!keyboard.open()) {
         cerr << "Live listening requires a usable console or terminal.\n";
@@ -302,7 +313,6 @@ int runListening(chrono::milliseconds limit, bool verbose) {
 
     MicrophoneCapture capture(model.sliceSamples);
     vector<int16_t> samples(model.sliceSamples);
-    HapticLink dryRunLink; // Left unopened, with cooldown shared across listening sessions.
     auto key = keyboard.read(false);
     while (key != Key::Quit && key != Key::Error) {
         cout << "Ready. Space starts listening. Q exits.\n" << flush;
@@ -310,9 +320,13 @@ int runListening(chrono::milliseconds limit, bool verbose) {
             this_thread::sleep_for(5ms);
         }
         if (key == Key::Space) {
-            key = listenSession(capture, samples, limit, dryRunLink, verbose,
-                                [&](bool allowSpace) { return keyboard.read(allowSpace); },
-                                [] { return chrono::steady_clock::now(); });
+            const auto [sessionKey, serialFailed] = listenSession(
+                capture, samples, limit, verbose,
+                [&](bool allowSpace) { return keyboard.read(allowSpace); },
+                [] { return chrono::steady_clock::now(); },
+                [&](Command command) { return link.send(command, verbose); });
+            if (serialFailed) return 1;
+            key = sessionKey;
             if (key != Key::Quit && key != Key::Error) {
                 key = keyboard.discardQueuedSpace();
             }
@@ -353,7 +367,6 @@ int main(int argc, char **argv) {
         }else if(arg == "-p" || arg == "--port"){
             if(i + 1 < argc && argv[i + 1][0] != '\0' && string_view(argv[i + 1]) != "--listen"){
                 port = argv[++i];
-                fileModeRequested = true;
             }
             else{
                 cerr << "Error: " << argv[i] << " requires a serial port (e.g. /dev/ttyACM0 or COM5).\n";
@@ -387,10 +400,10 @@ int main(int argc, char **argv) {
 
     if(listen){
         if(fileModeRequested || unknownOption){
-            cerr << "Error: --listen accepts only --session-ms and --verbose. WAV paths and serial options are file-mode arguments.\n";
+            cerr << "Error: --listen accepts only --session-ms, --verbose, and --port. WAV paths are file-mode arguments.\n";
             return 1;
         }
-        return runListening(sessionLimit, verbose);
+        return runListening(sessionLimit, verbose, port);
     }
     if(hasSessionLimit){
         cerr << "Error: --session-ms requires --listen.\n";
@@ -405,7 +418,7 @@ int main(int argc, char **argv) {
         cerr << "Usage:\n"; 
         cerr << " Single file: " << argv[0] << " -f <path_to_wav_file>\n";
         cerr << " Directory: " << argv[0] << " -d <path_to_directory>\n";
-        cerr << " Live listening: " << argv[0] << " --listen [--session-ms 10000] [--verbose]\n";
+        cerr << " Live listening: " << argv[0] << " --listen [--session-ms 10000] [--verbose] [-p PORT]\n";
         cerr << "   --verbose shows predictions, command decisions, and cooldown diagnostics.\n";
         cerr << "Example:\n"; 
         cerr << " " << argv[0] << " -f testWavs/goSampleTrained.wav\n";

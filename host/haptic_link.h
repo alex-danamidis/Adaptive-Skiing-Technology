@@ -15,7 +15,7 @@ public:
     ~HapticLink() { close(); }
     HapticLink(const HapticLink&) = delete;
     HapticLink& operator=(const HapticLink&) = delete;
-    bool open(const std::string& port);
+    bool open(const std::string& port, bool nonblocking = false);
     bool isOpen() const { return handle_ != kInvalid; }
 
     void setCooldownMs(unsigned ms) { cooldown_ms_ = ms; }

@@ -6,7 +6,6 @@
 #include <cmath>
 
 namespace {
-static_assert(EI_CLASSIFIER_LABEL_COUNT == kAudioLabelCount);
 static_assert(EI_CLASSIFIER_RAW_SAMPLES_PER_FRAME == 1);
 static_assert(EI_CLASSIFIER_RAW_SAMPLE_COUNT ==
               EI_CLASSIFIER_SLICE_SIZE * EI_CLASSIFIER_SLICES_PER_MODEL_WINDOW);

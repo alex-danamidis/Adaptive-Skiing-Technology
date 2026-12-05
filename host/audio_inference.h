@@ -4,7 +4,9 @@
 #include <cstddef>
 #include <cstdint>
 
-inline constexpr std::size_t kAudioLabelCount = 6;
+#include "model-parameters/model_metadata.h"
+
+inline constexpr std::size_t kAudioLabelCount = EI_CLASSIFIER_LABEL_COUNT;
 
 struct AudioModelInfo {
     std::size_t sampleRate;
