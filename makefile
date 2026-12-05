@@ -147,7 +147,7 @@ endif
 DEPFLAGS = -MMD -MP -MF "$(@:.o=.d)"
 CXX_COMPILE_FLAGS = $(CFLAGS) $(CXXFLAGS)
 
-$(HOST_OBJECTS) $(RECORDER_OBJECTS): private CXX_COMPILE_FLAGS = $(CXXFLAGS) -I. -Ihost -Itools -Wall -g -Os $(RECORDER_FLAGS)
+$(RECORDER_OBJECTS): private CXX_COMPILE_FLAGS = $(CXXFLAGS) -I. -Ihost -Itools -Wall -g -Os $(RECORDER_FLAGS)
 $(TEST_OBJECTS) $(COMMANDS_TEST_SUPPORT) $(HAPTICS_TEST_SUPPORT): private CXX_COMPILE_FLAGS += -UNDEBUG
 $(call objects,tests/test_microphone_stream.cpp): private CXX_COMPILE_FLAGS += $(RECORDER_FLAGS)
 

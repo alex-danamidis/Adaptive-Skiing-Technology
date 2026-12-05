@@ -301,16 +301,18 @@ int runListening(chrono::milliseconds limit, bool verbose, const string& port) {
         cerr << "The microphone and model sample rates differ.\n";
         return 1;
     }
-    HapticLink link; // Keep the port and cooldown across sessions.
-    if (!port.empty() && !link.open(port, true)) {
-        return 1;
-    }
 
     Keyboard keyboard;
     if (!keyboard.open()) {
         cerr << "Live listening requires a usable console or terminal.\n";
         return 1;
     }
+
+    HapticLink link; // Keep the port and cooldown across sessions.
+    if (!port.empty() && !link.open(port, true)) {
+        return 1;
+    }
+    SpeakerFeedback speaker;
 
     MicrophoneCapture capture(model.sliceSamples);
     vector<int16_t> samples(model.sliceSamples);
