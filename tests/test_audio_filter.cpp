@@ -1,44 +1,17 @@
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include "third_party/doctest/doctest.h"
+
 #include "audio_filter.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <iostream>
 #include <vector>
 
 namespace {
 
 constexpr double kRate = 16000.0;
 constexpr double kPi = 3.14159265358979323846;
-
-int failures = 0;
-
-#define CHECK(cond)                                                                   \
-    do {                                                                              \
-        if (!(cond)) {                                                                \
-            std::cerr << __FILE__ << ":" << __LINE__ << ": CHECK failed: " #cond "\n"; \
-            ++failures;                                                               \
-        }                                                                             \
-    } while (0)
-
-#define CHECK_LT(a, b)                                                                \
-    do {                                                                              \
-        const double va = (a), vb = (b);                                              \
-        if (!(va < vb)) {                                                             \
-            std::cerr << __FILE__ << ":" << __LINE__ << ": expected " #a " < " #b     \
-                      << " but got " << va << " vs " << vb << "\n";                   \
-            ++failures;                                                               \
-        }                                                                             \
-    } while (0)
-
-#define CHECK_GT(a, b)                                                                \
-    do {                                                                              \
-        const double va = (a), vb = (b);                                              \
-        if (!(va > vb)) {                                                             \
-            std::cerr << __FILE__ << ":" << __LINE__ << ": expected " #a " > " #b     \
-                      << " but got " << va << " vs " << vb << "\n";                   \
-            ++failures;                                                               \
-        }                                                                             \
-    } while (0)
 
 using Samples = std::vector<std::int16_t>;
 
@@ -83,58 +56,52 @@ Samples filtered(const Samples& input) {
     return out;
 }
 
-// ---- Frequency response ----
-
-void testPassesSpeechBand() {
+TEST_CASE("Preserves speech-band gain") {
     const Samples in = sine(1000.0, 20000.0, 4000);
     const Samples out = filtered(in);
     const double ratio = rms(out, 1000, 4000) / rms(in, 1000, 4000);
-    CHECK_GT(ratio, 0.85);
-    CHECK_LT(ratio, 1.15);
+    CHECK(ratio > 0.85);
+    CHECK(ratio < 1.15);
 }
 
-void testBlocksWindRumble() {
+TEST_CASE("Attenuates low-frequency wind rumble") {
     const Samples in = sine(50.0, 20000.0, 16000);
     const Samples out = filtered(in);
     const double ratio = rms(out, 8000, 16000) / rms(in, 8000, 16000);
-    CHECK_LT(ratio, 0.02);
+    CHECK(ratio < 0.02);
 }
 
-void testBlocksDcOffset() {
+TEST_CASE("Removes DC offset") {
     const Samples in(16000, 10000);
     const Samples out = filtered(in);
-    CHECK_LT(rms(out, 8000, 16000), 100.0);
+    CHECK(rms(out, 8000, 16000) < 100.0);
 }
 
-void testBlocksHighFrequencyHiss() {
+TEST_CASE("Attenuates high-frequency hiss") {
     const Samples in = sine(7000.0, 20000.0, 4000);
     const Samples out = filtered(in);
     const double ratio = rms(out, 1000, 4000) / rms(in, 1000, 4000);
-    CHECK_LT(ratio, 0.2);
+    CHECK(ratio < 0.2);
 }
 
-// ---- Gate ----
-
-void testGateQuietsSteadyLowLevelNoise() {
+TEST_CASE("Gate reduces steady low-level noise") {
     // A quiet, steady in-band signal looks like background noise to the gate.
     const Samples in = sine(1000.0, 100.0, 48000);  // 3 seconds
     const Samples out = filtered(in);
     const double ratio = rms(out, 32000, 48000) / rms(in, 32000, 48000);
-    CHECK_LT(ratio, 0.35);  // should settle near kGateMinGain (0.25)
-    CHECK_GT(ratio, 0.10);  // but never fully mute
+    CHECK(ratio < 0.35);  // should settle near kGateMinGain (0.25)
+    CHECK(ratio > 0.10);  // but never fully mute
 }
 
-void testGateOpensForSpeechAfterNoise() {
+TEST_CASE("Gate reopens for speech after noise") {
     const Samples in = concat(sine(1000.0, 100.0, 32000), sine(1000.0, 10000.0, 4800));
     const Samples out = filtered(in);
     const std::size_t burst = 32000;
     const double ratio = rms(out, burst + 2400, burst + 4800) / rms(in, burst + 2400, burst + 4800);
-    CHECK_GT(ratio, 0.85);
+    CHECK(ratio > 0.85);
 }
 
-// ---- Streaming behaviour ----
-
-void testChunkedMatchesSingleCall() {
+TEST_CASE("Chunked filtering matches a single call") {
     Samples input = sine(800.0, 8000.0, 16000);
     const Samples hiss = noise(1500.0, 16000);
     for (std::size_t i = 0; i < input.size(); ++i) {
@@ -155,7 +122,7 @@ void testChunkedMatchesSingleCall() {
     CHECK(actual == expected);
 }
 
-void testResetRestoresInitialState() {
+TEST_CASE("Reset restores initial filter state") {
     const Samples input = concat(sine(1000.0, 15000.0, 4000), noise(200.0, 4000));
     AudioFilter filter;
     filter.reset();
@@ -168,7 +135,7 @@ void testResetRestoresInitialState() {
     CHECK(first == second);
 }
 
-void testFreshFilterMatchesReset() {
+TEST_CASE("Fresh filter behaves like a reset filter") {
     // The default member initializers must match what reset() assigns.
     const Samples input = sine(1000.0, 15000.0, 4000);
     AudioFilter fresh;
@@ -177,9 +144,7 @@ void testFreshFilterMatchesReset() {
     CHECK(a == filtered(input));
 }
 
-// ---- Safety ----
-
-void testEmptyAndNullAreNoOps() {
+TEST_CASE("Empty and null inputs are no-ops") {
     const Samples input = sine(1000.0, 15000.0, 2000);
     const Samples expected = filtered(input);
 
@@ -193,7 +158,7 @@ void testEmptyAndNullAreNoOps() {
     CHECK(buffer == expected);
 }
 
-void testDoesNotWritePastBuffer() {
+TEST_CASE("Filtering stays within the sample buffer") {
     constexpr std::int16_t kCanary = 12345;
     Samples buffer(1002, kCanary);
     const Samples tone = sine(1000.0, 10000.0, 1000);
@@ -207,7 +172,7 @@ void testDoesNotWritePastBuffer() {
     CHECK(buffer.back() == kCanary);
 }
 
-void testSilenceStaysSilent() {
+TEST_CASE("Silence stays silent") {
     const Samples out = filtered(Samples(4000, 0));
     for (auto s : out) {
         CHECK(s == 0);
@@ -215,25 +180,3 @@ void testSilenceStaysSilent() {
 }
 
 } // namespace
-
-int main() {
-    testPassesSpeechBand();
-    testBlocksWindRumble();
-    testBlocksDcOffset();
-    testBlocksHighFrequencyHiss();
-    testGateQuietsSteadyLowLevelNoise();
-    testGateOpensForSpeechAfterNoise();
-    testChunkedMatchesSingleCall();
-    testResetRestoresInitialState();
-    testFreshFilterMatchesReset();
-    testEmptyAndNullAreNoOps();
-    testDoesNotWritePastBuffer();
-    testSilenceStaysSilent();
-
-    if (failures != 0) {
-        std::cerr << failures << " check(s) failed.\n";
-        return 1;
-    }
-    std::cout << "All audio filter tests passed.\n";
-    return 0;
-}

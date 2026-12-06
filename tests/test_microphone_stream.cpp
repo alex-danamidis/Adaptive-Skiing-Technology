@@ -1,3 +1,6 @@
+#define DOCTEST_CONFIG_IMPLEMENT
+#include "third_party/doctest/doctest.h"
+
 #include "audio_filter.h"
 #include "audio_inference.h"
 #include "speaker_feedback.h"
@@ -9,7 +12,7 @@
 
 #include <algorithm>
 #include <array>
-#include <cassert>
+#include <atomic>
 #include <chrono>
 #include <fstream>
 #include <iostream>
@@ -35,7 +38,9 @@ struct DeviceStub {
     bool deliverOnNextCheck = true;
 
     void feed(const std::int16_t* data, ma_uint32 frames) const {
-        assert(started && device != nullptr);
+        const bool ready = started && device != nullptr && callback != nullptr;
+        CHECK(ready);
+        if (!ready) return;
         callback(device, nullptr, data, frames);
     }
 
@@ -47,7 +52,8 @@ struct DeviceStub {
         ma_device_notification notification{};
         notification.pDevice = device;
         notification.type = type;
-        notify(&notification);
+        CHECK(notify != nullptr);
+        if (notify) notify(&notification);
     }
 };
 
@@ -60,8 +66,10 @@ ma_result testDeviceInit(ma_context* context, const ma_device_config* config, ma
     if (stub == nullptr) {
         return ma_device_init(context, config, device);
     }
-    assert(stub->device == nullptr && config->capture.format == ma_format_s16);
-    assert(config->capture.channels == 1 && config->sampleRate == 16000);
+    const bool valid = stub->device == nullptr && config->capture.format == ma_format_s16 &&
+                       config->capture.channels == 1 && config->sampleRate == 16000;
+    CHECK(valid);
+    if (!valid) return MA_ERROR;
     stub->device = device;
     stub->callback = config->dataCallback;
     stub->notify = config->notificationCallback;
@@ -115,7 +123,7 @@ void testDeviceUninit(ma_device* device) {
     if (stub == nullptr) {
         ma_device_uninit(device);
     } else {
-        assert(stub->device == device);
+        CHECK(stub->device == device);
         stub->device = nullptr;
         stub->started = false;
     }
@@ -127,7 +135,7 @@ AudioInferenceResult classifySessionTestSlice(const std::int16_t* samples, std::
     if (result.status == AudioInferenceStatus::Prediction) {
         const auto& labels = audioModelInfo().labels;
         const auto go = std::find(labels.begin(), labels.end(), std::string_view("go"));
-        assert(go != labels.end());
+        REQUIRE(go != labels.end());
         result.scores.fill(0.0f);
         result.scores[go - labels.begin()] = sessionPredictionConfidence;
     }
@@ -164,93 +172,138 @@ namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
-void testQueue() {
+struct SimulatedCapture {
+    ~SimulatedCapture() {
+        endContinuousSession();
+        simulatedDevice = {};
+        sessionPredictionConfidence = 1.0f;
+        spokenCommands.clear();
+    }
+};
+
+struct RedirectStream {
+    std::ostream& stream;
+    std::ios::fmtflags flags = stream.flags();
+    std::streamsize precision = stream.precision();
+    std::streambuf* original;
+
+    RedirectStream(std::ostream& output, std::ostringstream& log)
+        : stream(output), original(output.rdbuf(log.rdbuf())) {}
+
+    ~RedirectStream() {
+        stream.rdbuf(original);
+        stream.flags(flags);
+        stream.precision(precision);
+    }
+};
+
+struct TemporaryDirectory {
+    fs::path path;
+    bool created = fs::create_directory(path);
+
+    ~TemporaryDirectory() {
+        if (!created) return;
+        std::error_code error;
+        fs::remove_all(path, error);
+        CHECK_FALSE(error);
+    }
+};
+
+TEST_CASE_FIXTURE(SimulatedCapture, "Capture queue handles boundaries, restart, and device faults") {
     std::string error;
     MicrophoneCapture invalid(0);
-    assert(!invalid.start(error));
+    CHECK(!invalid.start(error));
 
     MicrophoneCapture capture(4);
     std::array<std::int16_t, 4> first{}, next{};
-    assert(capture.capacitySamples() == 8);
-    assert(capture.tryReadSlice(first.data(), first.size()) == CaptureReadStatus::Inactive);
-    assert(capture.start(error));
-    assert(!capture.start(error));
+    CHECK(capture.capacitySamples() == 8);
+    CHECK(capture.tryReadSlice(first.data(), first.size()) == CaptureReadStatus::Inactive);
+    REQUIRE(capture.start(error));
+    CHECK(!capture.start(error));
 
     stub->feed({1, 2});
-    assert(capture.queuedSamples() == 2);
-    assert(capture.tryReadSlice(first.data(), first.size()) == CaptureReadStatus::Pending);
-    assert(capture.queuedSamples() == 2 && first[0] == 0);
+    CHECK(capture.queuedSamples() == 2);
+    CHECK(capture.tryReadSlice(first.data(), first.size()) == CaptureReadStatus::Pending);
+    CHECK((capture.queuedSamples() == 2 && first[0] == 0));
     stub->feed({3, 4, 5, 6, 7});
-    assert(capture.tryReadSlice(first.data(), 3) == CaptureReadStatus::InvalidArgument);
-    assert(capture.tryReadSlice(first.data(), first.size()) == CaptureReadStatus::Ready);
-    assert((first == std::array<std::int16_t, 4>{1, 2, 3, 4}));
+    CHECK(capture.tryReadSlice(first.data(), 3) == CaptureReadStatus::InvalidArgument);
+    CHECK(capture.tryReadSlice(first.data(), first.size()) == CaptureReadStatus::Ready);
+    CHECK((first == std::array<std::int16_t, 4>{1, 2, 3, 4}));
 
     stub->feed({8, 9, 10, 11, 12}); // The write and the next read cross the ring boundary.
-    assert(capture.queuedSamples() == capture.capacitySamples());
-    assert(capture.tryReadSlice(next.data(), next.size()) == CaptureReadStatus::Ready);
-    assert((next == std::array<std::int16_t, 4>{5, 6, 7, 8}));
-    assert(capture.tryReadSlice(next.data(), next.size()) == CaptureReadStatus::Ready);
-    assert((next == std::array<std::int16_t, 4>{9, 10, 11, 12}));
-    assert((first == std::array<std::int16_t, 4>{1, 2, 3, 4}));
+    CHECK(capture.queuedSamples() == capture.capacitySamples());
+    CHECK(capture.tryReadSlice(next.data(), next.size()) == CaptureReadStatus::Ready);
+    CHECK((next == std::array<std::int16_t, 4>{5, 6, 7, 8}));
+    CHECK(capture.tryReadSlice(next.data(), next.size()) == CaptureReadStatus::Ready);
+    CHECK((next == std::array<std::int16_t, 4>{9, 10, 11, 12}));
+    CHECK((first == std::array<std::int16_t, 4>{1, 2, 3, 4}));
 
     stub->feed({13, 14, 15});
-    assert(capture.stop(error) && capture.queuedSamples() == 0 && stub->device == nullptr);
-    assert(capture.start(error));
-    assert(capture.tryReadSlice(next.data(), next.size()) == CaptureReadStatus::Pending);
+    CHECK((capture.stop(error) && capture.queuedSamples() == 0 && stub->device == nullptr));
+    REQUIRE(capture.start(error));
+    CHECK(capture.tryReadSlice(next.data(), next.size()) == CaptureReadStatus::Pending);
     stub->feed({21, 22, 23, 24, 25, 26, 27});
     stub->feed({28, 29});
-    assert(capture.queuedSamples() == 7);
-    assert(capture.tryReadSlice(next.data(), next.size()) == CaptureReadStatus::Overrun);
+    CHECK(capture.queuedSamples() == 7);
+    CHECK(capture.tryReadSlice(next.data(), next.size()) == CaptureReadStatus::Overrun);
     stub->feed({30});
-    assert(capture.queuedSamples() == 7);
-    assert((next == std::array<std::int16_t, 4>{9, 10, 11, 12}));
-    assert(!capture.stop(error) && error == captureReadError(CaptureReadStatus::Overrun));
-    assert(stub->device == nullptr && capture.queuedSamples() == 0);
-    assert(capture.stop(error) && error.empty());
+    CHECK(capture.queuedSamples() == 7);
+    CHECK((next == std::array<std::int16_t, 4>{9, 10, 11, 12}));
+    CHECK((!capture.stop(error) && error == captureReadError(CaptureReadStatus::Overrun)));
+    CHECK((stub->device == nullptr && capture.queuedSamples() == 0));
+    CHECK((capture.stop(error) && error.empty()));
 
-    assert(capture.start(error));
+    REQUIRE(capture.start(error));
     stub->feed(nullptr, 1);
-    assert(capture.tryReadSlice(next.data(), next.size()) == CaptureReadStatus::DeviceError);
-    assert(!capture.stop(error) && error == captureReadError(CaptureReadStatus::DeviceError));
-    assert(capture.start(error));
+    CHECK(capture.tryReadSlice(next.data(), next.size()) == CaptureReadStatus::DeviceError);
+    CHECK((!capture.stop(error) && error == captureReadError(CaptureReadStatus::DeviceError)));
+    REQUIRE(capture.start(error));
     stub->sendNotification(ma_device_notification_type_rerouted);
-    assert(capture.tryReadSlice(next.data(), next.size()) == CaptureReadStatus::DeviceError);
-    assert(!capture.stop(error) && error == captureReadError(CaptureReadStatus::DeviceError));
-    assert(capture.start(error));
+    CHECK(capture.tryReadSlice(next.data(), next.size()) == CaptureReadStatus::DeviceError);
+    CHECK((!capture.stop(error) && error == captureReadError(CaptureReadStatus::DeviceError)));
+    REQUIRE(capture.start(error));
     stub->started = false;
-    assert(capture.readAvailable(next.data(), next.size()).status == CaptureReadStatus::DeviceError);
-    assert(!capture.stop(error) && stub->device == nullptr);
+    CHECK(capture.readAvailable(next.data(), next.size()).status == CaptureReadStatus::DeviceError);
+    CHECK((!capture.stop(error) && stub->device == nullptr));
 
     stub->failStart = true;
-    assert(!capture.start(error) && stub->device == nullptr);
+    CHECK((!capture.start(error) && stub->device == nullptr));
     stub->failStart = false;
-    assert(capture.start(error));
+    REQUIRE(capture.start(error));
     stub->feed({91, 92});
     stub->finalBatch = {93};
-    assert(capture.stop(error));
+    CHECK(capture.stop(error));
     stub->finalBatch.clear();
-    assert(capture.queuedSamples() == 0);
+    CHECK(capture.queuedSamples() == 0);
 
-    assert(capture.start(error));
+    REQUIRE(capture.start(error));
     stub->failStop = true;
-    assert(!capture.stop(error) && stub->device == nullptr && capture.queuedSamples() == 0);
+    CHECK((!capture.stop(error) && stub->device == nullptr && capture.queuedSamples() == 0));
     stub->failStop = false;
-    assert(capture.start(error) && capture.stop(error));
+    CHECK((capture.start(error) && capture.stop(error)));
 }
 
-void testFilter() {
+TEST_CASE("Empty filter input preserves the response to extreme samples") {
     const std::array<std::int16_t, 4> original{std::numeric_limits<std::int16_t>::min(), 0, -37,
                                                std::numeric_limits<std::int16_t>::max()};
     auto samples = original;
     AudioFilter filter;
     filter.reset();
+    filter.process(nullptr, 0);
+    filter.process(samples.data(), 0);
+    CHECK(samples == original);
     filter.process(samples.data(), samples.size());
+
+    auto expected = original;
+    AudioFilter reference;
+    reference.reset();
+    reference.process(expected.data(), expected.size());
+    CHECK(samples == expected);
     filter.reset();
     filter.process(nullptr, 0);
-    assert(samples == original);
 }
 
-void testConcurrentDelivery() {
+TEST_CASE_FIXTURE(SimulatedCapture, "Concurrent capture delivers every slice in order") {
     constexpr std::size_t sliceSize = 16;
     constexpr std::size_t sliceCount = 200;
     std::array<std::int16_t, sliceSize * sliceCount> input;
@@ -259,12 +312,14 @@ void testConcurrentDelivery() {
     }
     MicrophoneCapture capture(sliceSize);
     std::string error;
-    assert(capture.start(error));
+    REQUIRE(capture.start(error));
     std::atomic<std::size_t> consumed{0};
+    std::atomic<bool> cancel{false};
     std::thread producer([&] {
         for (std::size_t slice = 0; slice < sliceCount; ++slice) {
             // Bound this test's producer to two slices ahead. Overflow is tested separately.
             while (slice - consumed.load(std::memory_order_acquire) >= 2) {
+                if (cancel.load()) return;
                 std::this_thread::yield();
             }
             const auto* samples = input.data() + slice * sliceSize;
@@ -278,36 +333,40 @@ void testConcurrentDelivery() {
     for (std::size_t slice = 0; slice < sliceCount; ++slice) {
         CaptureReadStatus status;
         do {
-            assert(Clock::now() < deadline);
             status = capture.tryReadSlice(output.data(), output.size());
             if (status == CaptureReadStatus::Pending) {
                 std::this_thread::yield();
             }
-        } while (status == CaptureReadStatus::Pending);
-        assert(status == CaptureReadStatus::Ready);
-        assert(std::equal(output.begin(), output.end(), input.data() + slice * sliceSize));
+        } while (status == CaptureReadStatus::Pending && Clock::now() < deadline);
+        CHECK(status == CaptureReadStatus::Ready);
+        if (status != CaptureReadStatus::Ready) break;
+        CHECK(std::equal(output.begin(), output.end(), input.data() + slice * sliceSize));
         consumed.store(slice + 1, std::memory_order_release);
     }
+    cancel.store(true);
     producer.join();
-    assert(capture.stop(error));
+    CHECK(consumed.load() == sliceCount);
+    CHECK(Clock::now() < deadline);
+    CHECK(capture.stop(error));
 }
 
 void checkWav(const fs::path& path, const std::vector<std::int16_t>& expected) {
-    assert(fs::file_size(path) == 44 + expected.size() * 2);
+    REQUIRE(fs::file_size(path) == 44 + expected.size() * 2);
     std::ifstream wav(path, std::ios::binary);
-    wav.seekg(44);
+    REQUIRE(wav.seekg(44).good());
     for (auto sample : expected) {
         const auto bits = static_cast<std::uint16_t>(sample);
-        assert(wav.get() == (bits & 0xff));
-        assert(wav.get() == (bits >> 8));
+        CHECK(wav.get() == (bits & 0xff));
+        CHECK(wav.get() == (bits >> 8));
     }
-    assert(wav.peek() == std::char_traits<char>::eof());
+    CHECK(wav.peek() == std::char_traits<char>::eof());
 }
 
-void testWavRecorder() {
-    const auto directory = fs::temp_directory_path() /
-                           ("ast-wav-test-" + std::to_string(Clock::now().time_since_epoch().count()));
-    assert(fs::create_directory(directory));
+TEST_CASE_FIXTURE(SimulatedCapture, "WAV recording preserves samples and cleans up failed recordings") {
+    const TemporaryDirectory temp{fs::temp_directory_path() /
+                                  ("ast-wav-test-" + std::to_string(Clock::now().time_since_epoch().count()))};
+    REQUIRE(temp.created);
+    const auto& directory = temp.path;
     const auto fixed = directory / "fixed.wav";
     const auto rejected = directory / "rejected.wav";
     std::string error;
@@ -316,32 +375,32 @@ void testWavRecorder() {
     for (std::size_t i = 0; i < stub->firstBatch.size(); ++i) {
         stub->firstBatch[i] = static_cast<std::int16_t>(static_cast<int>(i) - 2700);
     }
-    assert(recordMicrophoneToWav(fixed, 333ms, error));
+    REQUIRE(recordMicrophoneToWav(fixed, 333ms, error));
     checkWav(fixed, {stub->firstBatch.begin(), stub->firstBatch.begin() + 5328});
     std::vector<std::int16_t> window;
-    assert(read_wav_file(fixed.string(), window));
-    assert(window.size() == audioModelInfo().windowSamples);
-    assert(std::equal(window.begin(), window.begin() + 5328, stub->firstBatch.begin()));
-    assert(std::all_of(window.begin() + 5328, window.end(), [](auto sample) { return sample == 0; }));
-    assert(!recordMicrophoneToWav(fixed, 333ms, error));
+    REQUIRE(read_wav_file(fixed.string(), window));
+    REQUIRE(window.size() == audioModelInfo().windowSamples);
+    CHECK(std::equal(window.begin(), window.begin() + 5328, stub->firstBatch.begin()));
+    CHECK(std::all_of(window.begin() + 5328, window.end(), [](auto sample) { return sample == 0; }));
+    CHECK(!recordMicrophoneToWav(fixed, 333ms, error));
     checkWav(fixed, {stub->firstBatch.begin(), stub->firstBatch.begin() + 5328});
 
     stub->firstBatch.resize(16);
     stub->finalBatch.resize(8001); // A callback at shutdown can still invalidate the recording.
-    assert(!recordMicrophoneToWav(rejected, 1ms, error));
-    assert(error == captureReadError(CaptureReadStatus::Overrun));
-    assert(!fs::exists(rejected) && stub->device == nullptr);
+    CHECK(!recordMicrophoneToWav(rejected, 1ms, error));
+    CHECK(error == captureReadError(CaptureReadStatus::Overrun));
+    CHECK((!fs::exists(rejected) && stub->device == nullptr));
 
     stub->finalBatch.clear();
     stub->firstBatch.resize(15);
     const auto started = Clock::now();
-    assert(!recordMicrophoneToWav(rejected, 1ms, error));
-    assert(Clock::now() - started >= 1s && error.find("Timed out") != std::string::npos);
-    assert(!fs::exists(rejected) && stub->device == nullptr);
+    CHECK(!recordMicrophoneToWav(rejected, 1ms, error));
+    CHECK((Clock::now() - started >= 1s && error.find("Timed out") != std::string::npos));
+    CHECK((!fs::exists(rejected) && stub->device == nullptr));
     stub->firstBatch.clear();
 
-    assert(fs::remove(fixed));
-    assert(fs::remove(directory)); // Also verifies no .ast-recording directories remain.
+    CHECK(fs::remove(fixed));
+    CHECK(fs::remove(directory)); // Also verifies no .ast-recording directories remain.
 }
 
 void testLiveCommands(bool verbose) {
@@ -350,50 +409,45 @@ void testLiveCommands(bool verbose) {
     AudioInferenceResult result;
     result.scores[0] = result.scores[1] = 0.75f;
     const auto selected = selectPrediction(result, scores);
-    assert(selected.label == audioModelInfo().labels[0] && selected.confidence == 0.75f);
+    CHECK((selected.label == audioModelInfo().labels[0] && selected.confidence == 0.75f));
 
     std::ostringstream log;
-    const auto flags = std::cout.flags();
-    const auto precision = std::cout.precision();
-    auto* original = std::cout.rdbuf(log.rdbuf());
+    const RedirectStream output(std::cout, log);
     HapticLink link;
     link.setCooldownMs(60000);
     auto previous = Command::INVALID;
-    const CommandPrediction left{"left", 0.75f}, right{"right", 0.90f}, stop{"stop", 0.90f};
+    const CommandPrediction left{"left", 0.90f}, right{"right", 0.90f}, stop{"stop", 0.90f};
 
-    assert(liveCommandEvent(left, previous, verbose) == Command::LEFT);
-    assert(link.send(Command::LEFT, verbose) == Result::Success);
-    assert(liveCommandEvent(left, previous, verbose) == Command::INVALID);
-    assert(liveCommandEvent(right, previous, verbose) == Command::RIGHT);
-    assert(link.send(Command::RIGHT, verbose) == Result::Suppressed);
-    assert(liveCommandEvent(right, previous, verbose) == Command::INVALID);
-    assert(liveCommandEvent(stop, previous, verbose) == Command::STOP);
-    assert(link.send(Command::STOP, verbose) == Result::Success);
-    assert(liveCommandEvent(stop, previous, verbose) == Command::INVALID);
-    assert(liveCommandEvent(left, previous, verbose) == Command::LEFT);
-    assert(link.send(Command::LEFT, verbose) == Result::Suppressed);
+    CHECK(liveCommandEvent(left, previous, verbose) == Command::LEFT);
+    REQUIRE(link.send(Command::LEFT, verbose) == Result::Success);
+    CHECK(liveCommandEvent(left, previous, verbose) == Command::INVALID);
+    CHECK(liveCommandEvent(right, previous, verbose) == Command::RIGHT);
+    CHECK(link.send(Command::RIGHT, verbose) == Result::Suppressed);
+    CHECK(liveCommandEvent(right, previous, verbose) == Command::INVALID);
+    CHECK(liveCommandEvent(stop, previous, verbose) == Command::STOP);
+    CHECK(link.send(Command::STOP, verbose) == Result::Success);
+    CHECK(liveCommandEvent(stop, previous, verbose) == Command::INVALID);
+    CHECK(liveCommandEvent(left, previous, verbose) == Command::LEFT);
+    CHECK(link.send(Command::LEFT, verbose) == Result::Suppressed);
     // Disable cooldown to verify the blocked prediction stays a duplicate.
     link.setCooldownMs(0);
-    assert(liveCommandEvent(left, previous, verbose) == Command::INVALID);
+    CHECK(liveCommandEvent(left, previous, verbose) == Command::INVALID);
 
-    for (const CommandPrediction& rejected : {CommandPrediction{"left", 0.74f}, {"noise", 0.99f},
+    for (const CommandPrediction& rejected : {CommandPrediction{"left", 0.89f}, {"noise", 0.99f},
                                                {"unknown", 0.99f}}) {
-        assert(liveCommandEvent(rejected, previous, verbose) == Command::INVALID);
-        assert(liveCommandEvent(left, previous, verbose) == Command::LEFT);
+        CHECK(liveCommandEvent(rejected, previous, verbose) == Command::INVALID);
+        CHECK(liveCommandEvent(left, previous, verbose) == Command::LEFT);
     }
-    std::cout.rdbuf(original);
-    std::cout.flags(flags);
-    std::cout.precision(precision);
     if (verbose) {
-        assert(log.str().find("left 75.0% - Accepted\n[haptic] (dry run) LEFT -> '1'") != std::string::npos);
-        assert(log.str().find("right 90.0% - Accepted\n[haptic] RIGHT suppressed (cooldown)") != std::string::npos);
-        assert(log.str().find("right 90.0% - Duplicate\n") != std::string::npos);
-        assert(log.str().find("[haptic] (dry run) STOP -> '3'") != std::string::npos);
-        assert(log.str().find("left 74.0% - Rejected\n") != std::string::npos);
+        CHECK(log.str().find("left 90.0% - Accepted\n[haptic] (dry run) LEFT -> '1'") != std::string::npos);
+        CHECK(log.str().find("right 90.0% - Accepted\n[haptic] RIGHT suppressed (cooldown)") != std::string::npos);
+        CHECK(log.str().find("right 90.0% - Duplicate\n") != std::string::npos);
+        CHECK(log.str().find("[haptic] (dry run) STOP -> '3'") != std::string::npos);
+        CHECK(log.str().find("left 89.0% - Rejected\n") != std::string::npos);
     } else {
-        assert(log.str() == "[haptic] (dry run) LEFT -> '1'\n[haptic] (dry run) STOP -> '3'\n");
+        CHECK(log.str() == "[haptic] (dry run) LEFT -> '1'\n[haptic] (dry run) STOP -> '3'\n");
     }
-    assert(!link.isOpen());
+    CHECK(!link.isOpen());
 }
 
 void testListeningSession(bool verbose) {
@@ -403,7 +457,6 @@ void testListeningSession(bool verbose) {
     std::vector<std::int16_t> samples(model.sliceSamples);
     constexpr unsigned pollsPerSlice = 3; // Before reading, before inference, and after inference.
     const auto firstPredictionPoll = model.slicesPerWindow * pollsPerSlice;
-    HapticLink link;
     const SpeakerFeedback speaker;
     // Test Space, Q, deadline, and capture fault both after inference and before dispatch.
     const std::pair<Finish, unsigned> scenarios[] = {
@@ -422,14 +475,21 @@ void testListeningSession(bool verbose) {
         const auto [finish, finishPoll] = scenario;
         sessionPredictionConfidence = finish == Finish::Rejected ? 0.50f : 1.0f;
         spokenCommands.clear();
-        link.setCooldownMs(finish == Finish::Cooldown ? 60000 : 0);
+        HapticLink link;
+        if (finish == Finish::Cooldown) {
+            link.setCooldownMs(60000);
+            REQUIRE(link.send(Command::LEFT) == HapticLink::SendResult::Success);
+        } else {
+            link.setCooldownMs(0);
+        }
+        CAPTURE(verbose);
+        CAPTURE(finish);
+        CAPTURE(finishPoll);
         auto simulatedNow = Clock::time_point{};
         std::ostringstream log;
         std::ostringstream errors;
-        const auto flags = std::cout.flags();
-        const auto precision = std::cout.precision();
-        auto* original = std::cout.rdbuf(log.rdbuf());
-        auto* originalErrors = std::cerr.rdbuf(errors.rdbuf());
+        const RedirectStream output(std::cout, log);
+        const RedirectStream diagnostics(std::cerr, errors);
         unsigned polls = 0;
         unsigned dispatches = 0;
         const auto [key, serialFailed] = listenSession(capture, samples, 10s, verbose, speaker, [&](bool allowSpace) {
@@ -462,47 +522,50 @@ void testListeningSession(bool verbose) {
             }
             return Key::None;
         }, [&] { return simulatedNow; }, [&](Command command) {
-            assert(spokenCommands.empty());
+            CHECK(spokenCommands.empty());
             ++dispatches;
             return finish == Finish::SerialError ? HapticLink::SendResult::Failed : link.send(command, verbose);
         });
-        std::cout.rdbuf(original);
-        std::cout.flags(flags);
-        std::cout.precision(precision);
-        std::cerr.rdbuf(originalErrors);
         const bool logged = log.str().find("% - ") != std::string::npos;
-        assert(logged == (verbose && finishPoll > firstPredictionPoll));
-        assert((log.str().find("(dry run)") != std::string::npos) == (finish == Finish::Mapped));
-        assert((log.str().find("suppressed (cooldown)") != std::string::npos) ==
+        CHECK((logged == (verbose && finishPoll > firstPredictionPoll)));
+        CHECK((log.str().find("(dry run)") != std::string::npos) == (finish == Finish::Mapped));
+        CHECK((log.str().find("suppressed (cooldown)") != std::string::npos) ==
                (verbose && finish == Finish::Cooldown));
-        assert(serialFailed == (finish == Finish::SerialError));
-        assert((errors.str().find("Serial dispatch failed.") != std::string::npos) == serialFailed);
+        CHECK(serialFailed == (finish == Finish::SerialError));
+        CHECK((errors.str().find("Serial dispatch failed.") != std::string::npos) == serialFailed);
         const bool dispatched = finish == Finish::Mapped || finish == Finish::Cooldown || serialFailed;
-        assert(dispatches == (dispatched ? 1u : 0u));
+        CHECK(dispatches == (dispatched ? 1u : 0u));
         const auto expectedSpeech = finish == Finish::Mapped ? std::vector{Command::GO} : std::vector<Command>{};
-        assert(spokenCommands == expectedSpeech);
-        assert((log.str().find("Duplicate") != std::string::npos) == (verbose && finish == Finish::Mapped));
-        assert(errors.str().empty() == (finish != Finish::Fault && finish != Finish::InferenceError && !serialFailed));
-        assert(key == (finish == Finish::Space ? Key::Space :
+        CHECK(spokenCommands == expectedSpeech);
+        CHECK((log.str().find("Duplicate") != std::string::npos) == (verbose && finish == Finish::Mapped));
+        CHECK((errors.str().empty() == (finish != Finish::Fault && finish != Finish::InferenceError && !serialFailed)));
+        CHECK((key == (finish == Finish::Space ? Key::Space :
                        finish == Finish::Deadline || finish == Finish::Fault || finish == Finish::InferenceError || serialFailed
-                           ? Key::None : Key::Quit));
-        assert(stub->device == nullptr && capture.queuedSamples() == 0);
-        assert(classifySlice(samples.data(), samples.size()).error == AudioInferenceError::InvalidSession);
+                           ? Key::None : Key::Quit)));
+        CHECK((stub->device == nullptr && capture.queuedSamples() == 0));
+        CHECK(classifySlice(samples.data(), samples.size()).error == AudioInferenceError::InvalidSession);
     }
 
+}
+
+TEST_CASE_FIXTURE(SimulatedCapture, "Listening stops when no complete slice arrives") {
+    const auto& model = audioModelInfo();
+    MicrophoneCapture capture(model.sliceSamples);
+    std::vector<std::int16_t> samples(model.sliceSamples);
+    const SpeakerFeedback speaker;
+    HapticLink link;
     auto simulatedNow = Clock::time_point{};
     std::ostringstream errors;
-    auto* original = std::cerr.rdbuf(errors.rdbuf());
-    const auto [key, serialFailed] = listenSession(capture, samples, 10s, verbose, speaker, [&](bool allowSpace) {
+    const RedirectStream diagnostics(std::cerr, errors);
+    const auto [key, serialFailed] = listenSession(capture, samples, 10s, false, speaker, [&](bool allowSpace) {
         if (allowSpace) {
             simulatedNow += 2s;
         }
         return Key::None;
-    }, [&] { return simulatedNow; }, [&](Command command) { return link.send(command, verbose); });
-    std::cerr.rdbuf(original);
-    assert(key == Key::None && !serialFailed &&
-           errors.str().find("No complete microphone slice") != std::string::npos);
-    assert(stub->device == nullptr && capture.queuedSamples() == 0);
+    }, [&] { return simulatedNow; }, [&](Command command) { return link.send(command, false); });
+    CHECK((key == Key::None && !serialFailed &&
+           errors.str().find("No complete microphone slice") != std::string::npos));
+    CHECK((stub->device == nullptr && capture.queuedSamples() == 0));
 }
 
 int runLiveSmokeTest() {
@@ -588,28 +651,30 @@ int runLiveSmokeTest() {
 }
 } // namespace
 
+TEST_CASE("Live validation and duplicate handling work with and without diagnostics") {
+    SUBCASE("Quiet") { testLiveCommands(false); }
+    SUBCASE("Verbose") { testLiveCommands(true); }
+}
+
+TEST_CASE_FIXTURE(SimulatedCapture, "Listening handles cancellation, dispatch, and feedback") {
+    SUBCASE("Quiet") { testListeningSession(false); }
+    SUBCASE("Verbose") { testListeningSession(true); }
+}
+
+TEST_CASE_FIXTURE(SimulatedCapture, "Simulated microphone runs the continuous inference pipeline") {
+    stub->scheduledSlice.resize(audioModelInfo().sliceSamples);
+    stub->slicesToDeliver = 8;
+    CHECK(runLiveSmokeTest() == 0);
+    CHECK((stub->device == nullptr && stub->slicesToDeliver == 0));
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--live") {
         stub = nullptr;
         return runLiveSmokeTest();
     }
-    if (argc != 1) {
-        std::cerr << "Usage: test_microphone_stream [--live]\n";
-        return 2;
-    }
-    testQueue();
-    testConcurrentDelivery();
-    testFilter();
-    testWavRecorder();
-    for (bool verbose : {false, true}) {
-        testLiveCommands(verbose);
-        testListeningSession(verbose);
-    }
-    std::cout << "Microphone queue, pass-through filter, and WAV recorder tests passed.\n";
-
-    std::cout << "Running the smoke-test pipeline with a simulated device.\n";
-    stub->scheduledSlice.resize(audioModelInfo().sliceSamples);
-    stub->slicesToDeliver = 8;
-    assert(runLiveSmokeTest() == 0);
-    assert(stub->device == nullptr && stub->slicesToDeliver == 0);
+    std::ostream report(std::cout.rdbuf());
+    doctest::Context context(argc, argv);
+    context.setCout(&report);
+    return context.run();
 }
