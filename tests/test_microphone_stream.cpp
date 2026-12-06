@@ -1,5 +1,6 @@
 #include "audio_filter.h"
 #include "audio_inference.h"
+#include "speaker_feedback.h"
 #include "wav_recording.h"
 
 #define MA_NO_NULL
@@ -52,6 +53,8 @@ struct DeviceStub {
 
 DeviceStub simulatedDevice;
 DeviceStub* stub = &simulatedDevice;
+float sessionPredictionConfidence = 1.0f;
+std::vector<Command> spokenCommands;
 
 ma_result testDeviceInit(ma_context* context, const ma_device_config* config, ma_device* device) {
     if (stub == nullptr) {
@@ -126,11 +129,15 @@ AudioInferenceResult classifySessionTestSlice(const std::int16_t* samples, std::
         const auto go = std::find(labels.begin(), labels.end(), std::string_view("go"));
         assert(go != labels.end());
         result.scores.fill(0.0f);
-        result.scores[go - labels.begin()] = 1.0f;
+        result.scores[go - labels.begin()] = sessionPredictionConfidence;
     }
     return result;
 }
 } // namespace
+
+void SpeakerFeedback::speakCommand(Command command) const {
+    spokenCommands.push_back(command);
+}
 
 // Exercise the production capture logic and Miniaudio ring, replacing only the device calls.
 #define ma_device_init testDeviceInit
@@ -390,14 +397,14 @@ void testLiveCommands(bool verbose) {
 }
 
 void testListeningSession(bool verbose) {
-    enum class Finish { Space, Quit, Deadline, Fault, InferenceError, Mapped, Cooldown, SerialError };
+    enum class Finish { Space, Quit, Deadline, Fault, InferenceError, Rejected, Mapped, Cooldown, SerialError };
     const auto& model = audioModelInfo();
     MicrophoneCapture capture(model.sliceSamples);
     std::vector<std::int16_t> samples(model.sliceSamples);
     constexpr unsigned pollsPerSlice = 3; // Before reading, before inference, and after inference.
     const auto firstPredictionPoll = model.slicesPerWindow * pollsPerSlice;
     HapticLink link;
-    link.setCooldownMs(60000);
+    const SpeakerFeedback speaker;
     // Test Space, Q, deadline, and capture fault both after inference and before dispatch.
     const std::pair<Finish, unsigned> scenarios[] = {
              {Finish::Space, firstPredictionPoll}, {Finish::Quit, firstPredictionPoll},
@@ -406,11 +413,16 @@ void testListeningSession(bool verbose) {
              {Finish::Deadline, firstPredictionPoll + 1}, {Finish::Fault, firstPredictionPoll + 1},
              {Finish::InferenceError, firstPredictionPoll - 1},
              {Finish::Quit, pollsPerSlice + 1},
-             {Finish::Mapped, firstPredictionPoll + 2},
+             {Finish::Rejected, firstPredictionPoll + 2},
+             // Keep listening for a second GO after the successful mapping.
+             {Finish::Mapped, firstPredictionPoll + 6},
              {Finish::Cooldown, firstPredictionPoll + 2},
              {Finish::SerialError, firstPredictionPoll + 2}};
     for (const auto& scenario : scenarios) {
         const auto [finish, finishPoll] = scenario;
+        sessionPredictionConfidence = finish == Finish::Rejected ? 0.50f : 1.0f;
+        spokenCommands.clear();
+        link.setCooldownMs(finish == Finish::Cooldown ? 60000 : 0);
         auto simulatedNow = Clock::time_point{};
         std::ostringstream log;
         std::ostringstream errors;
@@ -420,7 +432,7 @@ void testListeningSession(bool verbose) {
         auto* originalErrors = std::cerr.rdbuf(errors.rdbuf());
         unsigned polls = 0;
         unsigned dispatches = 0;
-        const auto [key, serialFailed] = listenSession(capture, samples, 10s, verbose, [&](bool allowSpace) {
+        const auto [key, serialFailed] = listenSession(capture, samples, 10s, verbose, speaker, [&](bool allowSpace) {
             if (!allowSpace) {
                 return Key::None;
             }
@@ -436,6 +448,7 @@ void testListeningSession(bool verbose) {
                     case Finish::InferenceError:
                         endContinuousSession();
                         return Key::None;
+                    case Finish::Rejected:
                     case Finish::Mapped:
                     case Finish::SerialError:
                     case Finish::Cooldown: return Key::Quit;
@@ -444,8 +457,12 @@ void testListeningSession(bool verbose) {
             if (polls < firstPredictionPoll && polls % pollsPerSlice == 1) {
                 stub->feed(samples);
             }
+            if (finish == Finish::Mapped && polls == firstPredictionPoll + 2) {
+                stub->feed(samples);
+            }
             return Key::None;
         }, [&] { return simulatedNow; }, [&](Command command) {
+            assert(spokenCommands.empty());
             ++dispatches;
             return finish == Finish::SerialError ? HapticLink::SendResult::Failed : link.send(command, verbose);
         });
@@ -462,6 +479,9 @@ void testListeningSession(bool verbose) {
         assert((errors.str().find("Serial dispatch failed.") != std::string::npos) == serialFailed);
         const bool dispatched = finish == Finish::Mapped || finish == Finish::Cooldown || serialFailed;
         assert(dispatches == (dispatched ? 1u : 0u));
+        const auto expectedSpeech = finish == Finish::Mapped ? std::vector{Command::GO} : std::vector<Command>{};
+        assert(spokenCommands == expectedSpeech);
+        assert((log.str().find("Duplicate") != std::string::npos) == (verbose && finish == Finish::Mapped));
         assert(errors.str().empty() == (finish != Finish::Fault && finish != Finish::InferenceError && !serialFailed));
         assert(key == (finish == Finish::Space ? Key::Space :
                        finish == Finish::Deadline || finish == Finish::Fault || finish == Finish::InferenceError || serialFailed
@@ -473,7 +493,7 @@ void testListeningSession(bool verbose) {
     auto simulatedNow = Clock::time_point{};
     std::ostringstream errors;
     auto* original = std::cerr.rdbuf(errors.rdbuf());
-    const auto [key, serialFailed] = listenSession(capture, samples, 10s, verbose, [&](bool allowSpace) {
+    const auto [key, serialFailed] = listenSession(capture, samples, 10s, verbose, speaker, [&](bool allowSpace) {
         if (allowSpace) {
             simulatedNow += 2s;
         }

@@ -197,7 +197,8 @@ Command liveCommandEvent(const CommandPrediction& prediction, Command& previous,
 // Inject input, time, and dispatch for session tests.
 template<class ReadKey, class Now, class Send>
 pair<Key, bool> listenSession(MicrophoneCapture& capture, vector<int16_t>& samples,
-                              chrono::milliseconds limit, bool verbose, ReadKey readKey, Now now, Send send) {
+                              chrono::milliseconds limit, bool verbose, const SpeakerFeedback& speaker,
+                              ReadKey readKey, Now now, Send send) {
     AudioFilter filter;
     filter.reset();
     string error;
@@ -272,10 +273,14 @@ pair<Key, bool> listenSession(MicrophoneCapture& capture, vector<int16_t>& sampl
                 if (!pollActive() || !captureHealthy()) {
                     break;
                 }
-                if (send(command) == HapticLink::SendResult::Failed) {
+                const auto sendResult = send(command);
+                if (sendResult == HapticLink::SendResult::Failed) {
                     error = "Serial dispatch failed.";
                     serialFailed = true;
                     break;
+                }
+                if (sendResult == HapticLink::SendResult::Success) {
+                    speaker.speakCommand(command);
                 }
                 cout << flush;
             }
@@ -324,13 +329,10 @@ int runListening(chrono::milliseconds limit, bool verbose, const string& port) {
         }
         if (key == Key::Space) {
             const auto [sessionKey, serialFailed] = listenSession(
-                capture, samples, limit, verbose,
+                capture, samples, limit, verbose, speaker,
                 [&](bool allowSpace) { return keyboard.read(allowSpace); },
                 [] { return chrono::steady_clock::now(); },
-                [&](Command command) {
-                    speaker.speakCommand(command);
-                    return link.send(command, verbose);
-                });
+                [&](Command command) { return link.send(command, verbose); });
             if (serialFailed) return 1;
             key = sessionKey;
             if (key != Key::Quit && key != Key::Error) {
