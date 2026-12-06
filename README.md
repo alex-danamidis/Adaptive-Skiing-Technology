@@ -21,6 +21,8 @@ Use C++17 and GNU Make 4.x from the repository root. Binaries go in `build/`.
 
 Allow microphone access and use an interactive terminal. Tap Space to start or stop listening and Q or Ctrl+C to exit. Sessions default to 10 seconds. `--verbose` shows predictions and command decisions. Live mode defaults to dry run. Physical live output is for isolated bench testing only. The current model can predict GO with high confidence on silence.
 
+Live speech reports a successful dry-run mapping or a completed local serial write. Skier receipt remains unverified. The microphone can pick up spoken feedback and classify it as a new command.
+
 WAV mode accepts canonical 16 kHz mono PCM16. It runs dry unless you specify `-p PORT`.
 
 ## Tools and tests

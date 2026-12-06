@@ -170,7 +170,7 @@ $(APP): $(HOST_OBJECTS) $(MODEL_OBJECTS)
 $(RECORDER): $(RECORDER_OBJECTS)
 $(REPLAY): $(REPLAY_OBJECTS) $(MODEL_OBJECTS)
 $(AUDIO_TEST): $(call objects,tests/test_audio_inference.cpp) $(MODEL_OBJECTS)
-# This test includes the app and microphone implementation and links its own device stubs.
+# This test includes the app and microphone implementation and supplies device and speaker stubs.
 $(MICROPHONE_TEST): $(call objects,tests/test_microphone_stream.cpp tools/wav_recording.cpp host/audio_filter.cpp host/audio_inference.cpp host/keyboard_input.cpp host/commands.cpp host/haptic_link.cpp) $(MODEL_OBJECTS)
 $(COMMANDS_TEST): $(call objects,tests/test_commands.cpp) $(COMMANDS_TEST_SUPPORT)
 $(HAPTICS_TEST): $(call objects,tests/test_haptics.cpp) $(HAPTICS_TEST_SUPPORT)

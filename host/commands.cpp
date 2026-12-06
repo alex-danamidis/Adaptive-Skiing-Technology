@@ -14,7 +14,7 @@ CommandPrediction classifyCommand(const std::vector<CommandPrediction>& scores) 
 }
 
 Command validateCommand(const CommandPrediction& prediction) {
-    const float confidence_threshold = 0.75f;
+    const float confidence_threshold = 0.90f;
 
     if (prediction.confidence < confidence_threshold) {
         return Command::INVALID;
