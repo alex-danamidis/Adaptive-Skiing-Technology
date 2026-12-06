@@ -1,9 +1,10 @@
-#include <iostream>
-#include <cassert>
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include "third_party/doctest/doctest.h"
+
 #include <vector>
 #include "commands.h"
 
-int main() {
+TEST_CASE("Selects the highest score before applying the confidence threshold") {
     std::vector<CommandPrediction> scores = {
         {"stop", 0.05f},
         {"left", 0.08f},
@@ -15,10 +16,12 @@ int main() {
 
     CommandPrediction prediction = classifyCommand(scores);
 
-    assert(prediction.label == "go");
-    assert(prediction.confidence == 0.80f);
-    assert(validateCommand(prediction) == Command::GO);
+    CHECK(prediction.label == "go");
+    CHECK(prediction.confidence == 0.80f);
+    CHECK(validateCommand(prediction) == Command::INVALID);
+}
 
+TEST_CASE("Rejects the highest score when confidence is too low") {
     std::vector<CommandPrediction> lowScores = {
         {"left", 0.30f},
         {"right", 0.40f},
@@ -27,29 +30,34 @@ int main() {
 
     CommandPrediction lowPrediction = classifyCommand(lowScores);
 
-    assert(lowPrediction.label == "right");
-    assert(lowPrediction.confidence == 0.40f);
-    assert(validateCommand(lowPrediction) == Command::INVALID);
+    CHECK(lowPrediction.label == "right");
+    CHECK(lowPrediction.confidence == 0.40f);
+    CHECK(validateCommand(lowPrediction) == Command::INVALID);
+}
 
+TEST_CASE("Rejects an empty prediction") {
     std::vector<CommandPrediction> emptyScores = {};
 
     CommandPrediction emptyPrediction = classifyCommand(emptyScores);
-    
-    assert(emptyPrediction.label == "");
-    assert(emptyPrediction.confidence == 0.0f);
-    assert(validateCommand(emptyPrediction) == Command::INVALID);
 
-    assert(validateCommand({"go", 0.90f}) == Command::GO);
-    assert(validateCommand({"stop", 0.90f}) == Command::STOP);
-    assert(validateCommand({"left", 0.90f}) == Command::LEFT);
-    assert(validateCommand({"right", 0.90f}) == Command::RIGHT);
+    CHECK(emptyPrediction.label == "");
+    CHECK(emptyPrediction.confidence == 0.0f);
+    CHECK(validateCommand(emptyPrediction) == Command::INVALID);
+}
 
-    assert(validateCommand({"noise", 0.90f}) == Command::INVALID);
-    assert(validateCommand({"unknown", 0.90f}) == Command::INVALID);
+TEST_CASE("Validates known labels at the confidence threshold") {
+    CHECK(validateCommand({"go", 0.90f}) == Command::GO);
+    CHECK(validateCommand({"stop", 0.90f}) == Command::STOP);
+    CHECK(validateCommand({"left", 0.90f}) == Command::LEFT);
+    CHECK(validateCommand({"right", 0.90f}) == Command::RIGHT);
+}
 
-    assert(validateCommand({"left", 0.74f}) == Command::INVALID);
-    assert(validateCommand({"left", 0.75f}) == Command::LEFT);
+TEST_CASE("Rejects non-command labels") {
+    CHECK(validateCommand({"noise", 0.90f}) == Command::INVALID);
+    CHECK(validateCommand({"unknown", 0.90f}) == Command::INVALID);
+}
 
-    std::cout << "All command tests passed!\n";
-    return 0;
+TEST_CASE("Enforces the 90 percent confidence boundary") {
+    CHECK(validateCommand({"left", 0.89f}) == Command::INVALID);
+    CHECK(validateCommand({"left", 0.90f}) == Command::LEFT);
 }
