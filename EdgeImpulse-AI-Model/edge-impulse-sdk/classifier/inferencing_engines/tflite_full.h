@@ -62,7 +62,10 @@ typedef struct {
 } ei_tflite_state_t;
 
 std::map<uint32_t, ei_tflite_state_t*> ei_tflite_instances;
+<<<<<<< HEAD
 extern std::stringstream engine_info;
+=======
+>>>>>>> d81133e34ddd35788b4094103ab72c21f4167f42
 
 static inline unsigned int recommended_threads_count()
 {
@@ -148,12 +151,15 @@ static EI_IMPULSE_ERROR get_interpreter(ei_learning_block_config_tflite_graph_t 
             ei_printf("ERROR: ModifyGraphWithDelegate failed\n");
             return EI_IMPULSE_TFLITE_ERROR;
         }
+<<<<<<< HEAD
 
         if (EI_CLASSIFIER_TFLITE_INPUT_DATATYPE == EI_CLASSIFIER_DATATYPE_FLOAT32 &&
             TfLiteQnnDelegateHasCapability(kCapHtpRuntimeFp16) !=
             TfLiteQnnDelegateCapabilitySupported) {
                 engine_info << "The QNN SocModel doesn't support FP16, running inference on CPU";
         }
+=======
+>>>>>>> d81133e34ddd35788b4094103ab72c21f4167f42
 #elif EI_CLASSIFIER_USE_GPU_DELEGATES==1
         TfLiteGpuDelegateOptionsV2 options = TfLiteGpuDelegateOptionsV2Default();
 

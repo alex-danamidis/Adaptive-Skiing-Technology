@@ -42,8 +42,11 @@
 
 #if EI_CLASSIFIER_HAS_DATA_NORMALIZATION
 
+<<<<<<< HEAD
 using namespace ei;
 
+=======
+>>>>>>> d81133e34ddd35788b4094103ab72c21f4167f42
 extern "C" EI_IMPULSE_ERROR init_data_normalization(ei_impulse_handle_t *handle) {
     if (!handle) {
         return EI_IMPULSE_OUT_OF_MEMORY;

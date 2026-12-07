@@ -28,7 +28,11 @@
  * either express or implied. See the License for the specific language governing
  * permissions, disclaimers and limitations under the License.
  */
+<<<<<<< HEAD
 // Generated on: 07.12.2026 00:18:30
+=======
+// Generated on: 08.11.2026 22:59:32
+>>>>>>> d81133e34ddd35788b4094103ab72c21f4167f42
 
 #ifndef tflite_learn_1154907_4_GEN_H
 #define tflite_learn_1154907_4_GEN_H
