@@ -20,9 +20,8 @@
 namespace {
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
-constexpr auto kMinSpaceQuietPeriod = 600ms;
 
-// Only the calling thread restores the terminal and shuts down capture.
+// The interrupt handler signals the caller so cleanup stays on the thread that owns the terminal.
 std::atomic<bool> interrupted{false};
 static_assert(decltype(interrupted)::is_always_lock_free);
 
@@ -46,14 +45,13 @@ struct Keyboard::Impl {
     bool open();
     ~Impl();
     Key read(bool allowSpace);
-    Key discardQueuedSpace();
 
     Clock::time_point acceptSpaceAfter_{};
 #ifdef _WIN32
     HANDLE console_ = INVALID_HANDLE_VALUE;
     bool handlerInstalled_ = false;
-    std::chrono::milliseconds spaceQuietPeriod_{1125};
 #else
+    static constexpr auto kSpaceQuietPeriod = 600ms;
     enum class Escape { None, Prefix, Sequence };
 
     termios original_{};
@@ -74,12 +72,6 @@ bool Keyboard::Impl::open() {
     if (!GetConsoleMode(console_, &mode)) {
         return false;
     }
-    // Allow for the first repeat delay, which is longer than the interval between repeats.
-    int repeatDelay;
-    if (SystemParametersInfoW(SPI_GETKEYBOARDDELAY, 0, &repeatDelay, 0) &&
-        repeatDelay >= 0 && repeatDelay <= 3) {
-        spaceQuietPeriod_ = std::max(kMinSpaceQuietPeriod, (repeatDelay + 1) * 250ms + 125ms);
-    }
     handlerInstalled_ = SetConsoleCtrlHandler(handleInterrupt, TRUE);
     return handlerInstalled_;
 }
@@ -99,6 +91,8 @@ Key Keyboard::Impl::read(bool allowSpace) {
         return Key::Error;
     }
 
+    // Leave room for Windows' longest typical delay before the first repeat.
+    constexpr auto kSpaceQuietPeriod = 1125ms;
     Key key = Key::None;
     while (queued != 0) {
         INPUT_RECORD events[32];
@@ -122,7 +116,7 @@ Key Keyboard::Impl::read(bool allowSpace) {
                 if (allowSpace && now >= acceptSpaceAfter_) {
                     key = Key::Space;
                 }
-                acceptSpaceAfter_ = now + spaceQuietPeriod_;
+                acceptSpaceAfter_ = now + kSpaceQuietPeriod;
             }
         }
     }
@@ -216,21 +210,13 @@ Key Keyboard::Impl::read(bool allowSpace) {
                 if (allowSpace && now >= acceptSpaceAfter_) {
                     key = Key::Space;
                 }
-                acceptSpaceAfter_ = now + kMinSpaceQuietPeriod;
+                acceptSpaceAfter_ = now + kSpaceQuietPeriod;
             }
         }
     }
     return key;
 }
 #endif
-
-Key Keyboard::Impl::discardQueuedSpace() {
-#ifndef _WIN32
-    // Wait for quiet because more repeats can arrive after the current buffer is drained.
-    acceptSpaceAfter_ = Clock::now() + kMinSpaceQuietPeriod;
-#endif
-    return read(false);
-}
 
 Keyboard::Keyboard() : impl_(std::make_unique<Impl>()) {}
 
@@ -245,5 +231,9 @@ Key Keyboard::read(bool allowSpace) {
 }
 
 Key Keyboard::discardQueuedSpace() {
-    return impl_->discardQueuedSpace();
+#ifndef _WIN32
+    // Wait for quiet because more repeats can arrive after the current buffer is drained.
+    impl_->acceptSpaceAfter_ = Clock::now() + Impl::kSpaceQuietPeriod;
+#endif
+    return impl_->read(false);
 }

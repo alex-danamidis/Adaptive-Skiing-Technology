@@ -10,6 +10,7 @@ static_assert(EI_CLASSIFIER_RAW_SAMPLES_PER_FRAME == 1);
 static_assert(EI_CLASSIFIER_RAW_SAMPLE_COUNT ==
               EI_CLASSIFIER_SLICE_SIZE * EI_CLASSIFIER_SLICES_PER_MODEL_WINDOW);
 
+// The SDK keeps rolling audio features in shared state, so only one session can own them.
 bool continuousActive = false;
 std::size_t warmupSlices = 0;
 
@@ -40,7 +41,6 @@ AudioInferenceResult collectScores(const ei_impulse_result_t& sdk, bool warmingU
     AudioInferenceResult result;
     result.dspMicros = sdk.timing.dsp_us;
     result.inferenceMicros = sdk.timing.classification_us;
-    result.anomalyMicros = sdk.timing.anomaly_us;
     bool hasScores = false;
     for (std::size_t i = 0; i < result.scores.size(); ++i) {
         const auto& classification = sdk.classification[i];

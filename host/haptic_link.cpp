@@ -14,6 +14,14 @@
   #include <unistd.h>
 #endif
 
+static std::error_code lastSerialError() {
+#ifdef _WIN32
+    return {static_cast<int>(GetLastError()), std::system_category()};
+#else
+    return {errno, std::generic_category()};
+#endif
+}
+
 char commandToByte(Command cmd) {
     switch (cmd) {
         case Command::LEFT:  return '1';
@@ -36,12 +44,12 @@ static const char* commandName(Command cmd) {
 
 bool HapticLink::open(const std::string& port, [[maybe_unused]] bool nonblocking) {
     close();
-#ifdef _WIN32
     const auto reportFailure = [&](const char* operation) {
-        const auto code = GetLastError();
-        const std::error_code error(static_cast<int>(code), std::system_category());
-        std::cerr << "[haptic] could not " << operation << " " << port << ": " << error.message() << '\n';
+        const auto error = lastSerialError();
+        std::cerr << "[haptic] could not " << operation << " serial port '" << port << "': "
+                  << error.message() << " (OS error " << error.value() << ")\n";
     };
+#ifdef _WIN32
     std::string path = port;
     if (path.rfind("\\\\.\\", 0) != 0) path = "\\\\.\\" + path;
     HANDLE h = CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
@@ -81,10 +89,6 @@ bool HapticLink::open(const std::string& port, [[maybe_unused]] bool nonblocking
     }
     handle_ = reinterpret_cast<intptr_t>(h);
 #else
-    const auto reportFailure = [&](const char* operation) {
-        const std::error_code error(errno, std::generic_category());
-        std::cerr << "[haptic] could not " << operation << " " << port << ": " << error.message() << '\n';
-    };
     const int flags = O_RDWR | O_NOCTTY | (nonblocking ? O_NONBLOCK : 0);
     int fd = ::open(port.c_str(), flags);
     if (fd < 0) {
@@ -112,6 +116,7 @@ bool HapticLink::open(const std::string& port, [[maybe_unused]] bool nonblocking
     }
     handle_ = fd;
 #endif
+    // Opening some USB serial ports can reset the board.
     std::this_thread::sleep_for(std::chrono::seconds(2));
     std::cout << "[haptic] connected to " << port << "\n";
     return true;
@@ -144,15 +149,23 @@ HapticLink::SendResult HapticLink::send(Command cmd, bool showCooldown) {
     if (!isOpen()) {
         std::cout << "[haptic] (dry run) " << commandName(cmd) << " -> '" << byte << "'\n";
     } else {
-        bool ok;
 #ifdef _WIN32
         DWORD written = 0;
-        ok = WriteFile(reinterpret_cast<HANDLE>(handle_), &byte, 1, &written, nullptr) && written == 1;
+        const bool failed = !WriteFile(reinterpret_cast<HANDLE>(handle_), &byte, 1, &written, nullptr);
 #else
-        ok = ::write(static_cast<int>(handle_), &byte, 1) == 1;
+        const auto written = ::write(static_cast<int>(handle_), &byte, 1);
+        const bool failed = written < 0;
 #endif
-        if (!ok) {
-            std::cerr << "[haptic] serial write failed for " << commandName(cmd) << '\n';
+        // A short write does not necessarily set an OS error.
+        if (failed) {
+            const auto error = lastSerialError();
+            std::cerr << "[haptic] serial write failed for " << commandName(cmd) << ": "
+                      << error.message() << " (OS error " << error.value() << ")\n";
+            return SendResult::Failed;
+        }
+        if (written != 1) {
+            std::cerr << "[haptic] serial write failed for " << commandName(cmd)
+                      << ": wrote " << written << " of 1 byte\n";
             return SendResult::Failed;
         }
         std::cout << "[haptic] sent " << commandName(cmd) << " -> '" << byte << "'\n";

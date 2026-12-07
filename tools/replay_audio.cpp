@@ -20,56 +20,37 @@ using Clock = std::chrono::steady_clock;
 
 struct ReplayOptions {
     std::size_t leadMs = 0;
-    std::size_t gapMs = 0;
-    std::size_t tailMs = 0;
-    std::vector<fs::path> files;
+    std::string_view file;
 };
 
 void printUsage(std::ostream& out) {
-    out << "Usage: replay_audio [--lead-ms N] [--gap-ms N] [--tail-ms N] [input.wav ...]\n"
-        << "Supply WAV files in playback order or use --lead-ms alone to replay silence.\n";
+    out << "Usage: replay_audio [--lead-ms N] [input.wav]\n"
+        << "Use --lead-ms alone to replay silence.\n";
 }
 
 bool parseOptions(int argc, char** argv, ReplayOptions& options) {
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
-        if (arg == "--") {
-            for (++i; i < argc; ++i) {
-                options.files.emplace_back(argv[i]);
-            }
-            break;
-        }
-
-        std::size_t* milliseconds = nullptr;
         if (arg == "--lead-ms") {
-            milliseconds = &options.leadMs;
-        } else if (arg == "--gap-ms") {
-            milliseconds = &options.gapMs;
-        } else if (arg == "--tail-ms") {
-            milliseconds = &options.tailMs;
-        } else if (!arg.empty() && arg.front() != '-') {
-            options.files.emplace_back(argv[i]);
-            continue;
+            if (++i == argc) {
+                return false;
+            }
+            const std::string_view value = argv[i];
+            const auto end = value.data() + value.size();
+            const auto parsed = std::from_chars(value.data(), end, options.leadMs);
+            if (parsed.ec != std::errc{} || parsed.ptr != end ||
+                options.leadMs > std::numeric_limits<std::size_t>::max() / audioModelInfo().sampleRate) {
+                return false;
+            }
+        } else if (arg == "--" && options.file.empty() && i == argc - 2 && argv[i + 1][0] != '\0') {
+            options.file = argv[++i];
+        } else if (!arg.empty() && arg.front() != '-' && options.file.empty()) {
+            options.file = arg;
         } else {
             return false;
         }
-
-        if (++i == argc) {
-            return false;
-        }
-        const std::string_view value = argv[i];
-        const auto end = value.data() + value.size();
-        const auto parsed = std::from_chars(value.data(), end, *milliseconds);
-        if (parsed.ec != std::errc{} || parsed.ptr != end ||
-            *milliseconds > std::numeric_limits<std::size_t>::max() / audioModelInfo().sampleRate) {
-            return false;
-        }
     }
-    return !options.files.empty() || options.leadMs != 0 || options.tailMs != 0;
-}
-
-void appendSilence(std::vector<std::int16_t>& samples, std::size_t milliseconds) {
-    samples.insert(samples.end(), milliseconds * audioModelInfo().sampleRate / 1000, 0);
+    return !options.file.empty() || options.leadMs != 0;
 }
 
 bool appendWav(const fs::path& path, std::vector<std::int16_t>& samples) {
@@ -140,9 +121,7 @@ bool replay(const std::vector<std::int16_t>& samples, bool continuous) {
         return false;
     }
 
-    std::size_t warmup = 0;
     const auto inputSize = continuous ? model.sliceSamples : model.windowSamples;
-    std::vector<double> predictionTimes;
     // Advance both modes by one slice so their predictions align by window-end sample.
     for (std::size_t end = inputSize; end <= samples.size(); end += model.sliceSamples) {
         const auto* input = samples.data() + end - inputSize;
@@ -161,25 +140,11 @@ bool replay(const std::vector<std::int16_t>& samples, bool continuous) {
             endContinuousSession();
             return false;
         }
-        warmup += warmingUp;
-        if (!warmingUp) {
-            predictionTimes.push_back(wallMicros);
-        }
         printRow(mode, end, result, wallMicros);
     }
     if (continuous) {
         endContinuousSession();
     }
-    std::sort(predictionTimes.begin(), predictionTimes.end());
-    const auto count = predictionTimes.size();
-    const double sliceMicros = 1000000.0 * model.sliceSamples / model.sampleRate;
-    const auto p95 = (count * 95 + 99) / 100 - 1;
-    const double median = (predictionTimes[(count - 1) / 2] + predictionTimes[count / 2]) / 2;
-    const auto overBudget = predictionTimes.end() -
-                            std::upper_bound(predictionTimes.begin(), predictionTimes.end(), sliceMicros);
-    std::cerr << mode << " warm-up slices " << warmup << ", predictions " << count
-              << ", wall time (us) median " << median << ", p95 " << predictionTimes[p95]
-              << ", max " << predictionTimes.back() << ", over slice budget " << overBudget << '\n';
     return true;
 }
 } // namespace
@@ -196,26 +161,16 @@ int main(int argc, char** argv) {
     }
 
     try {
-        std::vector<std::int16_t> samples;
-        appendSilence(samples, options.leadMs);
-        for (std::size_t i = 0; i < options.files.size(); ++i) {
-            if (i != 0) {
-                appendSilence(samples, options.gapMs);
-            }
-            std::cerr << options.files[i] << " starts at sample " << samples.size() << '\n';
-            if (!appendWav(options.files[i], samples)) {
-                return 1;
-            }
-        }
-        appendSilence(samples, options.tailMs);
-
         const auto& model = audioModelInfo();
+        std::vector<std::int16_t> samples(options.leadMs * model.sampleRate / 1000, 0);
+        if (!options.file.empty() && !appendWav(fs::path(options.file), samples)) {
+            return 1;
+        }
+
         if (samples.size() < model.windowSamples) {
             std::cerr << "Replay needs at least one full model window of " << model.windowSamples << " samples.\n";
             return 1;
         }
-        std::cerr << "Timeline samples " << samples.size() << ", incomplete tail excluded "
-                  << samples.size() % model.sliceSamples << '\n';
         std::cout << std::fixed << std::setprecision(6) << "mode,end_sample,end_ms,status,label,confidence";
         for (const char* label : model.labels) {
             std::cout << ',' << label;

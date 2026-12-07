@@ -91,7 +91,6 @@ TEST_CASE("An SDK failure ends the session and allows a fresh start") {
     CHECK(classifySlice(quiet.data(), model.sliceSamples).error == AudioInferenceError::InvalidSession);
     REQUIRE(beginContinuousSession());
     CHECK(classifySlice(quiet.data(), model.sliceSamples).status == AudioInferenceStatus::WarmingUp);
-    endContinuousSession();
 }
 
 TEST_CASE("Unexpected scores during and after warm-up end the session") {

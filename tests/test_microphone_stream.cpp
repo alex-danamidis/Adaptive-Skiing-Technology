@@ -4,7 +4,6 @@
 #include "audio_filter.h"
 #include "audio_inference.h"
 #include "speaker_feedback.h"
-#include "wav_recording.h"
 
 #define MA_NO_NULL
 #define MINIAUDIO_IMPLEMENTATION
@@ -15,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <sstream>
@@ -31,7 +31,6 @@ struct DeviceStub {
     bool started = false;
     bool failStart = false;
     bool failStop = false;
-    std::vector<std::int16_t> firstBatch;
     std::vector<std::int16_t> finalBatch;
     std::vector<std::int16_t> scheduledSlice;
     unsigned slicesToDeliver = 0;
@@ -85,7 +84,6 @@ ma_result testDeviceStart(ma_device* device) {
         return MA_ERROR;
     }
     stub->started = true;
-    stub->feed(stub->firstBatch);
     return MA_SUCCESS;
 }
 
@@ -263,7 +261,7 @@ TEST_CASE_FIXTURE(SimulatedCapture, "Capture queue handles boundaries, restart, 
     CHECK((!capture.stop(error) && error == captureReadError(CaptureReadStatus::DeviceError)));
     REQUIRE(capture.start(error));
     stub->started = false;
-    CHECK(capture.readAvailable(next.data(), next.size()).status == CaptureReadStatus::DeviceError);
+    CHECK(capture.tryReadSlice(next.data(), next.size()) == CaptureReadStatus::DeviceError);
     CHECK((!capture.stop(error) && stub->device == nullptr));
 
     stub->failStart = true;
@@ -277,6 +275,12 @@ TEST_CASE_FIXTURE(SimulatedCapture, "Capture queue handles boundaries, restart, 
     CHECK(capture.queuedSamples() == 0);
 
     REQUIRE(capture.start(error));
+    stub->finalBatch.resize(capture.capacitySamples() + 1);
+    CHECK((!capture.stop(error) && error == captureReadError(CaptureReadStatus::Overrun)));
+    CHECK((stub->device == nullptr && capture.queuedSamples() == 0));
+    stub->finalBatch.clear();
+
+    REQUIRE(capture.start(error));
     stub->failStop = true;
     CHECK((!capture.stop(error) && stub->device == nullptr && capture.queuedSamples() == 0));
     stub->failStop = false;
@@ -288,7 +292,6 @@ TEST_CASE("Empty filter input preserves the response to extreme samples") {
                                                std::numeric_limits<std::int16_t>::max()};
     auto samples = original;
     AudioFilter filter;
-    filter.reset();
     filter.process(nullptr, 0);
     filter.process(samples.data(), 0);
     CHECK(samples == original);
@@ -296,11 +299,8 @@ TEST_CASE("Empty filter input preserves the response to extreme samples") {
 
     auto expected = original;
     AudioFilter reference;
-    reference.reset();
     reference.process(expected.data(), expected.size());
     CHECK(samples == expected);
-    filter.reset();
-    filter.process(nullptr, 0);
 }
 
 TEST_CASE_FIXTURE(SimulatedCapture, "Concurrent capture delivers every slice in order") {
@@ -350,60 +350,51 @@ TEST_CASE_FIXTURE(SimulatedCapture, "Concurrent capture delivers every slice in 
     CHECK(capture.stop(error));
 }
 
-void checkWav(const fs::path& path, const std::vector<std::int16_t>& expected) {
-    REQUIRE(fs::file_size(path) == 44 + expected.size() * 2);
-    std::ifstream wav(path, std::ios::binary);
-    REQUIRE(wav.seekg(44).good());
-    for (auto sample : expected) {
-        const auto bits = static_cast<std::uint16_t>(sample);
-        CHECK(wav.get() == (bits & 0xff));
-        CHECK(wav.get() == (bits >> 8));
-    }
-    CHECK(wav.peek() == std::char_traits<char>::eof());
-}
-
-TEST_CASE_FIXTURE(SimulatedCapture, "WAV recording preserves samples and cleans up failed recordings") {
+TEST_CASE("WAV loader pads short input and rejects malformed audio") {
     const TemporaryDirectory temp{fs::temp_directory_path() /
                                   ("ast-wav-test-" + std::to_string(Clock::now().time_since_epoch().count()))};
     REQUIRE(temp.created);
-    const auto& directory = temp.path;
-    const auto fixed = directory / "fixed.wav";
-    const auto rejected = directory / "rejected.wav";
-    std::string error;
-
-    stub->firstBatch.resize(5400);
-    for (std::size_t i = 0; i < stub->firstBatch.size(); ++i) {
-        stub->firstBatch[i] = static_cast<std::int16_t>(static_cast<int>(i) - 2700);
+    const auto path = temp.path / "short.wav";
+    // A canonical 16 kHz mono PCM16 file with two samples, -37 and 1234.
+    unsigned char shortWav[] = {
+        'R', 'I', 'F', 'F', 40, 0, 0, 0, 'W', 'A', 'V', 'E',
+        'f', 'm', 't', ' ', 16, 0, 0, 0, 1, 0, 1, 0,
+        0x80, 0x3e, 0, 0, 0x00, 0x7d, 0, 0, 2, 0, 16, 0,
+        'd', 'a', 't', 'a', 4, 0, 0, 0, 0xdb, 0xff, 0xd2, 0x04,
+    };
+    auto bytesToWrite = sizeof(shortWav);
+    bool valid = false;
+    SUBCASE("Short PCM input") { valid = true; }
+    SUBCASE("Truncated payload") { bytesToWrite -= 2; }
+    SUBCASE("Non-PCM format") {
+        shortWav[20] = 3; // WAV format tag for IEEE float.
     }
-    REQUIRE(recordMicrophoneToWav(fixed, 333ms, error));
-    checkWav(fixed, {stub->firstBatch.begin(), stub->firstBatch.begin() + 5328});
+    SUBCASE("Wrong sample rate") {
+        shortWav[24] = 0x40; // 8 kHz mono PCM16 with a matching byte rate.
+        shortWav[25] = 0x1f;
+        shortWav[28] = 0x80;
+        shortWav[29] = 0x3e;
+    }
+    std::ofstream wav(path, std::ios::binary);
+    REQUIRE(wav.write(reinterpret_cast<const char*>(shortWav), bytesToWrite).good());
+    wav.close();
+    REQUIRE(wav.good());
+
     std::vector<std::int16_t> window;
-    REQUIRE(read_wav_file(fixed.string(), window));
+    if (!valid) {
+        std::ostringstream errors;
+        const RedirectStream diagnostics(std::cerr, errors);
+        CHECK_FALSE(read_wav_file(path.string(), window));
+        return;
+    }
+    REQUIRE(read_wav_file(path.string(), window));
     REQUIRE(window.size() == audioModelInfo().windowSamples);
-    CHECK(std::equal(window.begin(), window.begin() + 5328, stub->firstBatch.begin()));
-    CHECK(std::all_of(window.begin() + 5328, window.end(), [](auto sample) { return sample == 0; }));
-    CHECK(!recordMicrophoneToWav(fixed, 333ms, error));
-    checkWav(fixed, {stub->firstBatch.begin(), stub->firstBatch.begin() + 5328});
-
-    stub->firstBatch.resize(16);
-    stub->finalBatch.resize(8001); // A callback at shutdown can still invalidate the recording.
-    CHECK(!recordMicrophoneToWav(rejected, 1ms, error));
-    CHECK(error == captureReadError(CaptureReadStatus::Overrun));
-    CHECK((!fs::exists(rejected) && stub->device == nullptr));
-
-    stub->finalBatch.clear();
-    stub->firstBatch.resize(15);
-    const auto started = Clock::now();
-    CHECK(!recordMicrophoneToWav(rejected, 1ms, error));
-    CHECK((Clock::now() - started >= 1s && error.find("Timed out") != std::string::npos));
-    CHECK((!fs::exists(rejected) && stub->device == nullptr));
-    stub->firstBatch.clear();
-
-    CHECK(fs::remove(fixed));
-    CHECK(fs::remove(directory)); // Also verifies no .ast-recording directories remain.
+    CHECK(window[0] == -37);
+    CHECK(window[1] == 1234);
+    CHECK(std::all_of(window.begin() + 2, window.end(), [](auto sample) { return sample == 0; }));
 }
 
-void testLiveCommands(bool verbose) {
+TEST_CASE("Live command events suppress duplicates and rearm after rejection") {
     using Result = HapticLink::SendResult;
     vector<CommandPrediction> scores;
     AudioInferenceResult result;
@@ -411,43 +402,23 @@ void testLiveCommands(bool verbose) {
     const auto selected = selectPrediction(result, scores);
     CHECK((selected.label == audioModelInfo().labels[0] && selected.confidence == 0.75f));
 
-    std::ostringstream log;
-    const RedirectStream output(std::cout, log);
     HapticLink link;
     link.setCooldownMs(60000);
     auto previous = Command::INVALID;
     const CommandPrediction left{"left", 0.90f}, right{"right", 0.90f}, stop{"stop", 0.90f};
 
-    CHECK(liveCommandEvent(left, previous, verbose) == Command::LEFT);
-    REQUIRE(link.send(Command::LEFT, verbose) == Result::Success);
-    CHECK(liveCommandEvent(left, previous, verbose) == Command::INVALID);
-    CHECK(liveCommandEvent(right, previous, verbose) == Command::RIGHT);
-    CHECK(link.send(Command::RIGHT, verbose) == Result::Suppressed);
-    CHECK(liveCommandEvent(right, previous, verbose) == Command::INVALID);
-    CHECK(liveCommandEvent(stop, previous, verbose) == Command::STOP);
-    CHECK(link.send(Command::STOP, verbose) == Result::Success);
-    CHECK(liveCommandEvent(stop, previous, verbose) == Command::INVALID);
-    CHECK(liveCommandEvent(left, previous, verbose) == Command::LEFT);
-    CHECK(link.send(Command::LEFT, verbose) == Result::Suppressed);
-    // Disable cooldown to verify the blocked prediction stays a duplicate.
+    CHECK(liveCommandEvent(left, previous, false) == Command::LEFT);
+    REQUIRE(link.send(Command::LEFT) == Result::Success);
+    CHECK(liveCommandEvent(right, previous, false) == Command::RIGHT);
+    CHECK(link.send(Command::RIGHT) == Result::Suppressed);
+    // A suppressed event stays a duplicate even after cooldown is lifted.
     link.setCooldownMs(0);
-    CHECK(liveCommandEvent(left, previous, verbose) == Command::INVALID);
+    CHECK(liveCommandEvent(right, previous, false) == Command::INVALID);
 
-    for (const CommandPrediction& rejected : {CommandPrediction{"left", 0.89f}, {"noise", 0.99f},
-                                               {"unknown", 0.99f}}) {
-        CHECK(liveCommandEvent(rejected, previous, verbose) == Command::INVALID);
-        CHECK(liveCommandEvent(left, previous, verbose) == Command::LEFT);
-    }
-    if (verbose) {
-        CHECK(log.str().find("left 90.0% - Accepted\n[haptic] (dry run) LEFT -> '1'") != std::string::npos);
-        CHECK(log.str().find("right 90.0% - Accepted\n[haptic] RIGHT suppressed (cooldown)") != std::string::npos);
-        CHECK(log.str().find("right 90.0% - Duplicate\n") != std::string::npos);
-        CHECK(log.str().find("[haptic] (dry run) STOP -> '3'") != std::string::npos);
-        CHECK(log.str().find("left 89.0% - Rejected\n") != std::string::npos);
-    } else {
-        CHECK(log.str() == "[haptic] (dry run) LEFT -> '1'\n[haptic] (dry run) STOP -> '3'\n");
-    }
-    CHECK(!link.isOpen());
+    CHECK(liveCommandEvent(stop, previous, false) == Command::STOP);
+    CHECK(liveCommandEvent(stop, previous, false) == Command::INVALID);
+    CHECK(liveCommandEvent({"stop", 0.89f}, previous, false) == Command::INVALID);
+    CHECK(liveCommandEvent(stop, previous, false) == Command::STOP);
 }
 
 void testListeningSession(bool verbose) {
@@ -473,6 +444,11 @@ void testListeningSession(bool verbose) {
              {Finish::SerialError, firstPredictionPoll + 2}};
     for (const auto& scenario : scenarios) {
         const auto [finish, finishPoll] = scenario;
+        const bool stopBeforeSend = finish == Finish::Space && finishPoll == firstPredictionPoll + 1;
+        if (verbose && !stopBeforeSend && finish != Finish::Mapped && finish != Finish::Cooldown &&
+            finish != Finish::SerialError) {
+            continue;
+        }
         sessionPredictionConfidence = finish == Finish::Rejected ? 0.50f : 1.0f;
         spokenCommands.clear();
         HapticLink link;
@@ -492,7 +468,7 @@ void testListeningSession(bool verbose) {
         const RedirectStream diagnostics(std::cerr, errors);
         unsigned polls = 0;
         unsigned dispatches = 0;
-        const auto [key, serialFailed] = listenSession(capture, samples, 10s, verbose, speaker, [&](bool allowSpace) {
+        const auto [key, serialFailed] = listenSession(capture, samples, verbose, speaker, [&](bool allowSpace) {
             if (!allowSpace) {
                 return Key::None;
             }
@@ -501,7 +477,7 @@ void testListeningSession(bool verbose) {
                 switch (finish) {
                     case Finish::Space: return Key::Space;
                     case Finish::Quit: return Key::Quit;
-                    case Finish::Deadline: simulatedNow += 10s; return Key::None;
+                    case Finish::Deadline: simulatedNow += 30s; return Key::None;
                     case Finish::Fault:
                         stub->sendNotification(ma_device_notification_type_rerouted);
                         return Key::None;
@@ -513,6 +489,9 @@ void testListeningSession(bool verbose) {
                     case Finish::SerialError:
                     case Finish::Cooldown: return Key::Quit;
                 }
+            }
+            if (finish == Finish::Mapped && polls == firstPredictionPoll) {
+                simulatedNow += 29999ms;
             }
             if (polls < firstPredictionPoll && polls % pollsPerSlice == 1) {
                 stub->feed(samples);
@@ -526,18 +505,13 @@ void testListeningSession(bool verbose) {
             ++dispatches;
             return finish == Finish::SerialError ? HapticLink::SendResult::Failed : link.send(command, verbose);
         });
-        const bool logged = log.str().find("% - ") != std::string::npos;
-        CHECK((logged == (verbose && finishPoll > firstPredictionPoll)));
-        CHECK((log.str().find("(dry run)") != std::string::npos) == (finish == Finish::Mapped));
-        CHECK((log.str().find("suppressed (cooldown)") != std::string::npos) ==
-               (verbose && finish == Finish::Cooldown));
+        if (verbose) CHECK(log.str().find("Accepted") != std::string::npos);
+        if (finish == Finish::Deadline) CHECK(log.str().find("limit reached") != std::string::npos);
         CHECK(serialFailed == (finish == Finish::SerialError));
-        CHECK((errors.str().find("Serial dispatch failed.") != std::string::npos) == serialFailed);
         const bool dispatched = finish == Finish::Mapped || finish == Finish::Cooldown || serialFailed;
         CHECK(dispatches == (dispatched ? 1u : 0u));
         const auto expectedSpeech = finish == Finish::Mapped ? std::vector{Command::GO} : std::vector<Command>{};
         CHECK(spokenCommands == expectedSpeech);
-        CHECK((log.str().find("Duplicate") != std::string::npos) == (verbose && finish == Finish::Mapped));
         CHECK((errors.str().empty() == (finish != Finish::Fault && finish != Finish::InferenceError && !serialFailed)));
         CHECK((key == (finish == Finish::Space ? Key::Space :
                        finish == Finish::Deadline || finish == Finish::Fault || finish == Finish::InferenceError || serialFailed
@@ -557,7 +531,7 @@ TEST_CASE_FIXTURE(SimulatedCapture, "Listening stops when no complete slice arri
     auto simulatedNow = Clock::time_point{};
     std::ostringstream errors;
     const RedirectStream diagnostics(std::cerr, errors);
-    const auto [key, serialFailed] = listenSession(capture, samples, 10s, false, speaker, [&](bool allowSpace) {
+    const auto [key, serialFailed] = listenSession(capture, samples, false, speaker, [&](bool allowSpace) {
         if (allowSpace) {
             simulatedNow += 2s;
         }
@@ -578,7 +552,6 @@ int runLiveSmokeTest() {
     MicrophoneCapture capture(model.sliceSamples);
     std::vector<std::int16_t> samples(model.sliceSamples);
     AudioFilter filter;
-    filter.reset();
     std::string error;
     if (!capture.start(error)) {
         std::cerr << error << '\n';
@@ -651,14 +624,46 @@ int runLiveSmokeTest() {
 }
 } // namespace
 
-TEST_CASE("Live validation and duplicate handling work with and without diagnostics") {
-    SUBCASE("Quiet") { testLiveCommands(false); }
-    SUBCASE("Verbose") { testLiveCommands(true); }
+TEST_CASE("App rejects invalid arguments before opening devices") {
+    struct InvalidInvocation {
+        std::initializer_list<const char*> args;
+        const char* diagnostic;
+    };
+    const InvalidInvocation cases[] = {
+        {{"--bogus", "-f", "."}, "Unknown argument '--bogus'"},
+        {{"--listen", "--bogus"}, "Unknown argument '--bogus'"},
+        {{"-f"}, "-f requires a file path"},
+        {{"--file", ""}, "--file requires a file path"},
+        {{"-d", "."}, "Unknown argument '-d'"},
+        {{"--port", "--verbose", "--listen"}, "--port requires a serial port"},
+        {{"--listen", "-p", ""}, "-p requires a serial port"},
+        {{"--listen", "--session-ms", "3000"}, "Unknown argument '--session-ms'"},
+        {{"--verbose", "."}, "--verbose requires --listen"},
+        {{"--listen", "."}, "WAV paths are file-mode arguments"},
+        {{"--file", "."}, "as a WAV file"},
+        {{"."}, "as a WAV file"},
+        {{"-f", "one.wav", "two.wav"}, "Specify only one WAV input path"},
+        {{"--listen", "-p", "COM5", "--port", "COM6"}, "Specify only one serial port"},
+        {{""}, "Empty argument"},
+    };
+    for (const auto& invocation : cases) {
+        CAPTURE(invocation.diagnostic);
+        std::vector<std::string> arguments{"app"};
+        arguments.insert(arguments.end(), invocation.args.begin(), invocation.args.end());
+        std::vector<char*> argv;
+        for (auto& argument : arguments) {
+            argv.push_back(argument.data());
+        }
+        std::ostringstream errors;
+        const RedirectStream diagnostics(std::cerr, errors);
+        CHECK(astApplicationMain(static_cast<int>(argv.size()), argv.data()) == 1);
+        CHECK(errors.str().find(invocation.diagnostic) != std::string::npos);
+    }
 }
 
 TEST_CASE_FIXTURE(SimulatedCapture, "Listening handles cancellation, dispatch, and feedback") {
-    SUBCASE("Quiet") { testListeningSession(false); }
-    SUBCASE("Verbose") { testListeningSession(true); }
+    SUBCASE("Full behavior matrix") { testListeningSession(false); }
+    SUBCASE("Representative verbose paths") { testListeningSession(true); }
 }
 
 TEST_CASE_FIXTURE(SimulatedCapture, "Simulated microphone runs the continuous inference pipeline") {

@@ -1,5 +1,7 @@
 #include "commands.h"
 
+#include <cmath>
+
 CommandPrediction classifyCommand(const std::vector<CommandPrediction>& scores) {
     CommandPrediction prediction = {"", 0.0f};
 
@@ -16,7 +18,8 @@ CommandPrediction classifyCommand(const std::vector<CommandPrediction>& scores) 
 Command validateCommand(const CommandPrediction& prediction) {
     const float confidence_threshold = 0.90f;
 
-    if (prediction.confidence < confidence_threshold) {
+    if (!std::isfinite(prediction.confidence) || prediction.confidence < confidence_threshold ||
+        prediction.confidence > 1.0f) {
         return Command::INVALID;
     }
 
