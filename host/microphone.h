@@ -9,11 +9,6 @@ inline constexpr unsigned kMicrophoneSampleRate = 16000;
 
 enum class CaptureReadStatus { Ready, Pending, Overrun, DeviceError, Inactive, InvalidArgument };
 
-struct CaptureReadResult {
-    CaptureReadStatus status;
-    std::size_t samples;
-};
-
 const char* captureReadError(CaptureReadStatus status);
 
 // One calling thread owns the device and consumes samples. Miniaudio's callback is the sole producer.
@@ -30,9 +25,6 @@ public:
 
     // Pending consumes no samples. Ready copies a complete slice into caller-owned storage.
     CaptureReadStatus tryReadSlice(std::int16_t* destination, std::size_t capacity);
-
-    // Copies up to capacity samples. Pending means no samples were consumed.
-    CaptureReadResult readAvailable(std::int16_t* destination, std::size_t capacity);
 
     // Ready means capture is active and no fault is latched, regardless of queue occupancy.
     CaptureReadStatus health();

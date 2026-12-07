@@ -4,26 +4,12 @@ CXX ?= g++
 
 # Settings
 NAME = app
-DEFAULT_BUILD_PATH := ./build
-BUILD_PATH ?= $(DEFAULT_BUILD_PATH)
-MODEL ?= 1
-
-ifeq ($(MODEL),1)
+BUILD_PATH ?= ./build
 MODEL_DIR := EdgeImpulse-AI-Model
-else ifeq ($(MODEL),2)
-MODEL_DIR := EdgeImpulse-AI-ModelV2
-else
-$(error Invalid MODEL '$(MODEL)'. Use MODEL=1 or MODEL=2)
-endif
-
-OUTPUT_PATH := $(BUILD_PATH)/model$(MODEL)
-OBJECT_PATH := $(OUTPUT_PATH)/obj
-ifeq ($(MODEL),1)
-ifeq ($(abspath $(BUILD_PATH)),$(abspath $(DEFAULT_BUILD_PATH)))
 OUTPUT_PATH := $(BUILD_PATH)
-OBJECT_PATH := $(OUTPUT_PATH)/obj/model1
-endif
-endif
+# Update the object namespace when replacing the Edge Impulse export.
+OBJECT_PATH := $(OUTPUT_PATH)/obj/ei-deploy-6
+BUILD_RULES := $(lastword $(MAKEFILE_LIST))
 
 HOST_SOURCES = $(addprefix host/,main.cpp commands.cpp haptic_link.cpp keyboard_input.cpp microphone.cpp audio_filter.cpp audio_inference.cpp speaker_feedback.cpp)
 
@@ -35,14 +21,12 @@ CFLAGS += -g						# Generate GDB debugger information
 CFLAGS += -Wno-strict-aliasing		# Disable warnings about strict aliasing
 CFLAGS += -Os						# Optimize for size
 CFLAGS += -DNDEBUG					# Disable assert() macro
-CFLAGS += -DEI_CLASSIFIER_ENABLE_DETECTION_POSTPROCESS_OP	# Add TFLite_Detection_PostProcess operation
 
 # C++ only compiler flags
 CXXFLAGS += -std=c++17				# Use C++17 standard
 
 # Linker flags
 LDFLAGS += -lm 						# Link to math.h
-LDFLAGS += -lstdc++					# Link to stdc++.h
 
 # Include C source code for required libraries
 CSOURCES += $(wildcard $(MODEL_DIR)/edge-impulse-sdk/CMSIS/DSP/Source/TransformFunctions/*.c) \
@@ -61,10 +45,8 @@ CXXSOURCES += 	$(wildcard $(MODEL_DIR)/tflite-model/*.cpp) \
 				$(wildcard $(MODEL_DIR)/edge-impulse-sdk/dsp/memory.cpp) \
 				$(wildcard $(MODEL_DIR)/edge-impulse-sdk/porting/posix/*.c*) \
 				$(wildcard $(MODEL_DIR)/edge-impulse-sdk/porting/mingw32/*.c*)
-CCSOURCES +=
 
 # Use LiteRT (previously Tensorflow Lite) for Microcontrollers (TFLM)
-CFLAGS += -DTF_LITE_DISABLE_X86_NEON=1
 CSOURCES +=	$(MODEL_DIR)/edge-impulse-sdk/tensorflow/lite/c/common.c
 CCSOURCES +=	$(wildcard $(MODEL_DIR)/edge-impulse-sdk/tensorflow/lite/kernels/*.cc) \
 				$(wildcard $(MODEL_DIR)/edge-impulse-sdk/tensorflow/lite/kernels/internal/*.cc) \
@@ -104,24 +86,22 @@ objects = $(addprefix $(OBJECT_PATH)/,$(addsuffix .o,$(1)))
 
 MODEL_OBJECTS := $(call objects,$(CSOURCES) $(CXXSOURCES) $(CCSOURCES))
 HOST_OBJECTS := $(call objects,$(HOST_SOURCES))
-RECORDER_OBJECTS := $(call objects,tools/record_mic.cpp tools/wav_recording.cpp host/microphone.cpp host/audio_filter.cpp)
-REPLAY_OBJECTS := $(call objects,tools/replay_audio.cpp host/audio_inference.cpp host/microphone.cpp host/audio_filter.cpp)
+REPLAY_OBJECTS := $(call objects,tools/replay_audio.cpp host/audio_inference.cpp host/microphone.cpp)
 TEST_SOURCES := tests/test_audio_inference.cpp tests/test_microphone_stream.cpp tests/test_commands.cpp tests/test_haptics.cpp tests/test_audio_filter.cpp
 TEST_OBJECTS := $(call objects,$(TEST_SOURCES))
 
-OBJECTS := $(sort $(MODEL_OBJECTS) $(HOST_OBJECTS) $(RECORDER_OBJECTS) $(REPLAY_OBJECTS) $(TEST_OBJECTS))
+OBJECTS := $(sort $(MODEL_OBJECTS) $(HOST_OBJECTS) $(REPLAY_OBJECTS) $(TEST_OBJECTS))
 DEPENDENCIES := $(OBJECTS:.o=.d)
 DIRECTORIES := $(sort $(OUTPUT_PATH) $(patsubst %/,%,$(dir $(OBJECTS))))
 
 ifeq ($(OS), Windows_NT)
 EXE_EXT := .exe
 else ifeq ($(shell uname -s), Linux)
-RECORDER_FLAGS := -pthread
-RECORDER_LIBS := -ldl -lm
+AUDIO_THREAD_FLAGS := -pthread
+AUDIO_LIBS := -ldl -lm
 endif
 
 APP := $(OUTPUT_PATH)/$(NAME)$(EXE_EXT)
-RECORDER := $(OUTPUT_PATH)/record_mic$(EXE_EXT)
 REPLAY := $(OUTPUT_PATH)/replay_audio$(EXE_EXT)
 AUDIO_TEST := $(OUTPUT_PATH)/test_audio_inference$(EXE_EXT)
 MICROPHONE_TEST := $(OUTPUT_PATH)/test_microphone_stream$(EXE_EXT)
@@ -129,16 +109,15 @@ COMMANDS_TEST := $(OUTPUT_PATH)/test_commands$(EXE_EXT)
 HAPTICS_TEST := $(OUTPUT_PATH)/test_haptics$(EXE_EXT)
 AUDIO_FILTER_TEST := $(OUTPUT_PATH)/test_audio_filter$(EXE_EXT)
 TEST_EXECUTABLES := $(AUDIO_TEST) $(MICROPHONE_TEST) $(COMMANDS_TEST) $(HAPTICS_TEST) $(AUDIO_FILTER_TEST)
-EXECUTABLES := $(APP) $(RECORDER) $(REPLAY) $(TEST_EXECUTABLES)
+EXECUTABLES := $(APP) $(REPLAY) $(TEST_EXECUTABLES)
 MODEL_EXECUTABLES := $(APP) $(REPLAY) $(AUDIO_TEST) $(MICROPHONE_TEST)
 
 .DEFAULT_GOAL := all
 HOST_TEST_TARGETS := test_audio_inference test_microphone_stream test_commands test_haptics test_audio_filter
-.PHONY: all app record_mic replay_audio test $(HOST_TEST_TARGETS) clean
+.PHONY: all app replay_audio test $(HOST_TEST_TARGETS) clean
 
 all: app
 app: $(APP)
-record_mic: $(RECORDER)
 replay_audio: $(REPLAY)
 
 test: $(TEST_EXECUTABLES)
@@ -171,44 +150,41 @@ endif
 DEPFLAGS = -MMD -MP -MF "$(@:.o=.d)"
 CXX_COMPILE_FLAGS = $(CFLAGS) $(CXXFLAGS)
 
-$(RECORDER_OBJECTS): private CXX_COMPILE_FLAGS = $(CXXFLAGS) -I. -Ihost -Itools -Wall -g -Os $(RECORDER_FLAGS)
-$(call objects,tests/test_microphone_stream.cpp): private CXX_COMPILE_FLAGS += $(RECORDER_FLAGS)
+$(call objects,host/microphone.cpp): private CXX_COMPILE_FLAGS = $(filter-out -DNDEBUG,$(CFLAGS)) $(CXXFLAGS) $(AUDIO_THREAD_FLAGS)
+$(call objects,tests/test_microphone_stream.cpp): private CXX_COMPILE_FLAGS += $(AUDIO_THREAD_FLAGS)
 
-$(OBJECT_PATH)/%.c.o: %.c | $$(@D)
+$(OBJECT_PATH)/%.c.o: %.c $(BUILD_RULES) | $$(@D)
 	$(CC) $(CFLAGS) $(DEPFLAGS) -c "$<" -o "$@"
 
-$(OBJECT_PATH)/%.cc.o: %.cc | $$(@D)
+$(OBJECT_PATH)/%.cc.o: %.cc $(BUILD_RULES) | $$(@D)
 	$(CXX) $(CXX_COMPILE_FLAGS) $(DEPFLAGS) -c "$<" -o "$@"
 
-$(OBJECT_PATH)/%.cpp.o: %.cpp | $$(@D)
+$(OBJECT_PATH)/%.cpp.o: %.cpp $(BUILD_RULES) | $$(@D)
 	$(CXX) $(CXX_COMPILE_FLAGS) $(DEPFLAGS) -c "$<" -o "$@"
 
 $(APP): $(HOST_OBJECTS) $(MODEL_OBJECTS)
-$(RECORDER): $(RECORDER_OBJECTS)
 $(REPLAY): $(REPLAY_OBJECTS) $(MODEL_OBJECTS)
 $(AUDIO_TEST): $(call objects,tests/test_audio_inference.cpp) $(MODEL_OBJECTS)
 # This test includes the app and microphone implementation and supplies device and speaker stubs.
-$(MICROPHONE_TEST): $(call objects,tests/test_microphone_stream.cpp tools/wav_recording.cpp host/audio_filter.cpp host/audio_inference.cpp host/keyboard_input.cpp host/commands.cpp host/haptic_link.cpp) $(MODEL_OBJECTS)
+$(MICROPHONE_TEST): $(call objects,tests/test_microphone_stream.cpp host/audio_filter.cpp host/audio_inference.cpp host/keyboard_input.cpp host/commands.cpp host/haptic_link.cpp) $(MODEL_OBJECTS)
 $(COMMANDS_TEST): $(call objects,tests/test_commands.cpp) $(call objects,host/commands.cpp)
 $(HAPTICS_TEST): $(call objects,tests/test_haptics.cpp) $(call objects,host/haptic_link.cpp)
 $(AUDIO_FILTER_TEST): $(call objects,tests/test_audio_filter.cpp host/audio_filter.cpp)
 
-$(APP) $(REPLAY) $(MICROPHONE_TEST): private AUDIO_LINK_FLAGS = $(RECORDER_FLAGS) $(RECORDER_LIBS)
+$(APP) $(REPLAY) $(MICROPHONE_TEST): private AUDIO_LINK_FLAGS = $(AUDIO_THREAD_FLAGS) $(AUDIO_LIBS)
+$(EXECUTABLES): $(BUILD_RULES) | $(OUTPUT_PATH)
 
-$(MODEL_EXECUTABLES): | $(OUTPUT_PATH)
+$(MODEL_EXECUTABLES):
 ifeq ($(OS), Windows_NT)
-	$(file >$@.rsp,$^)
+	$(file >$@.rsp,$(filter %.o,$^))
 	$(CXX) @"$@.rsp" -o "$@" $(LDFLAGS) $(AUDIO_LINK_FLAGS)
 RESPONSE_FILES := $(addsuffix .rsp,$(MODEL_EXECUTABLES))
 else
-	$(CXX) $^ -o "$@" $(LDFLAGS) $(AUDIO_LINK_FLAGS)
+	$(CXX) $(filter %.o,$^) -o "$@" $(LDFLAGS) $(AUDIO_LINK_FLAGS)
 endif
 
-$(RECORDER): | $(OUTPUT_PATH)
-	$(CXX) $(RECORDER_FLAGS) $^ -o "$@" $(RECORDER_LIBS)
-
-$(COMMANDS_TEST) $(HAPTICS_TEST) $(AUDIO_FILTER_TEST): | $(OUTPUT_PATH)
-	$(CXX) $(CFLAGS) $(CXXFLAGS) $^ -o "$@"
+$(COMMANDS_TEST) $(HAPTICS_TEST) $(AUDIO_FILTER_TEST):
+	$(CXX) $(CFLAGS) $(CXXFLAGS) $(filter %.o,$^) -o "$@"
 
 # Remove only known outputs. A manifest keeps the Windows command below cmd.exe's length limit.
 clean:

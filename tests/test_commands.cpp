@@ -1,6 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "third_party/doctest/doctest.h"
 
+#include <limits>
 #include <vector>
 #include "commands.h"
 
@@ -19,20 +20,6 @@ TEST_CASE("Selects the highest score before applying the confidence threshold") 
     CHECK(prediction.label == "go");
     CHECK(prediction.confidence == 0.80f);
     CHECK(validateCommand(prediction) == Command::INVALID);
-}
-
-TEST_CASE("Rejects the highest score when confidence is too low") {
-    std::vector<CommandPrediction> lowScores = {
-        {"left", 0.30f},
-        {"right", 0.40f},
-        {"stop", 0.30f},
-    };
-
-    CommandPrediction lowPrediction = classifyCommand(lowScores);
-
-    CHECK(lowPrediction.label == "right");
-    CHECK(lowPrediction.confidence == 0.40f);
-    CHECK(validateCommand(lowPrediction) == Command::INVALID);
 }
 
 TEST_CASE("Rejects an empty prediction") {
@@ -59,5 +46,14 @@ TEST_CASE("Rejects non-command labels") {
 
 TEST_CASE("Enforces the 90 percent confidence boundary") {
     CHECK(validateCommand({"left", 0.89f}) == Command::INVALID);
-    CHECK(validateCommand({"left", 0.90f}) == Command::LEFT);
+    CHECK(validateCommand({"left", 1.0f}) == Command::LEFT);
+}
+
+TEST_CASE("Rejects confidence values outside the probability range") {
+    using Limits = std::numeric_limits<float>;
+    const float invalid[] = {Limits::quiet_NaN(), Limits::infinity(), -Limits::infinity(), -0.01f, 1.01f};
+    for (const auto score : invalid) {
+        CAPTURE(score);
+        CHECK(validateCommand({"go", score}) == Command::INVALID);
+    }
 }

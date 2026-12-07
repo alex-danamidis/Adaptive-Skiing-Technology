@@ -27,7 +27,6 @@ struct AudioInferenceResult {
     std::array<float, kAudioLabelCount> scores{};
     std::int64_t dspMicros = 0;
     std::int64_t inferenceMicros = 0;
-    std::int64_t anomalyMicros = 0;
 };
 
 const AudioModelInfo& audioModelInfo();

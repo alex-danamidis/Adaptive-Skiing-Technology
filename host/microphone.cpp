@@ -1,6 +1,5 @@
 #include "microphone.h"
 
-#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <limits>
@@ -26,6 +25,7 @@ struct MicrophoneCapture::Impl {
     explicit Impl(std::size_t slice) : sliceSamples(slice) {}
 
     ~Impl() {
+        // Uninitialize the device first so its callback cannot outlive the ring.
         if (deviceOpen) {
             stopRequested.store(true, std::memory_order_release);
             ma_device_uninit(&device);
@@ -60,7 +60,7 @@ struct MicrophoneCapture::Impl {
             self.latchFault(CaptureReadStatus::DeviceError);
             return;
         }
-        // Only the reader can change free space before this callback commits, and it can only free more.
+        // Reject the whole callback on overrun so inference never sees samples joined across a gap.
         if (frames > ma_pcm_rb_available_write(&self.ring)) {
             self.latchFault(CaptureReadStatus::Overrun);
             return;
@@ -75,7 +75,7 @@ struct MicrophoneCapture::Impl {
                 return;
             }
             std::memcpy(destination, source, chunk * sizeof(*source));
-            // Commit publishes only the samples already copied into this contiguous region.
+            // Publish each region only after its samples are ready for the reader.
             if (ma_pcm_rb_commit_write(&self.ring, chunk) != MA_SUCCESS) {
                 self.latchFault(CaptureReadStatus::DeviceError);
                 return;
@@ -106,45 +106,40 @@ struct MicrophoneCapture::Impl {
         return fault.load(std::memory_order_acquire);
     }
 
-    CaptureReadResult read(std::int16_t* destination, std::size_t capacity, bool exact) {
-        if (destination == nullptr && capacity != 0) {
-            return {CaptureReadStatus::InvalidArgument, 0};
-        }
-        const auto available = static_cast<std::size_t>(ma_pcm_rb_available_read(&ring));
-        if (capacity == 0 || available == 0 || (exact && available < capacity)) {
-            return {CaptureReadStatus::Pending, 0};
+    CaptureReadStatus readSlice(std::int16_t* destination) {
+        if (ma_pcm_rb_available_read(&ring) < sliceSamples) {
+            return CaptureReadStatus::Pending;
         }
 
-        const auto requested = static_cast<ma_uint32>(std::min(available, capacity));
-        auto remaining = requested;
+        auto remaining = static_cast<ma_uint32>(sliceSamples);
         while (remaining != 0) {
             void* source;
             auto chunk = remaining;
             if (ma_pcm_rb_acquire_read(&ring, &chunk, &source) != MA_SUCCESS || chunk == 0) {
                 latchFault(CaptureReadStatus::DeviceError);
-                return {CaptureReadStatus::DeviceError, 0};
+                return CaptureReadStatus::DeviceError;
             }
             std::memcpy(destination, source, chunk * sizeof(*destination));
             // The producer can reuse this region as soon as the caller's copy is complete.
             if (ma_pcm_rb_commit_read(&ring, chunk) != MA_SUCCESS) {
                 latchFault(CaptureReadStatus::DeviceError);
-                return {CaptureReadStatus::DeviceError, 0};
+                return CaptureReadStatus::DeviceError;
             }
             destination += chunk;
             remaining -= chunk;
         }
-        return {CaptureReadStatus::Ready, requested};
+        return CaptureReadStatus::Ready;
     }
 
-    CaptureReadResult readActive(std::int16_t* destination, std::size_t capacity, bool exact) {
+    CaptureReadStatus readActiveSlice(std::int16_t* destination) {
         const auto before = status();
         if (before != CaptureReadStatus::Ready) {
-            return {before, 0};
+            return before;
         }
-        const auto result = read(destination, capacity, exact);
+        const auto result = readSlice(destination);
         // A fault during the copy makes those samples unusable.
         const auto after = status();
-        return after == CaptureReadStatus::Ready ? result : CaptureReadResult{after, 0};
+        return after == CaptureReadStatus::Ready ? result : after;
     }
 
     bool closeDevice(std::string& error) {
@@ -223,11 +218,7 @@ CaptureReadStatus MicrophoneCapture::tryReadSlice(std::int16_t* destination, std
     if (capacity < impl_->sliceSamples || destination == nullptr) {
         return CaptureReadStatus::InvalidArgument;
     }
-    return impl_->readActive(destination, impl_->sliceSamples, true).status;
-}
-
-CaptureReadResult MicrophoneCapture::readAvailable(std::int16_t* destination, std::size_t capacity) {
-    return impl_->readActive(destination, capacity, false);
+    return impl_->readActiveSlice(destination);
 }
 
 CaptureReadStatus MicrophoneCapture::health() {

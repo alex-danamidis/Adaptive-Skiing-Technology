@@ -3,6 +3,9 @@
 
 #include "haptic_link.h"
 
+#include <iostream>
+#include <sstream>
+
 TEST_CASE("Maps commands to serial bytes") {
     CHECK(commandToByte(Command::LEFT) == '1');
     CHECK(commandToByte(Command::RIGHT) == '2');
@@ -31,4 +34,17 @@ TEST_CASE("Cooldown suppresses movement commands and lets STOP through") {
     REQUIRE(cooldownLink.send(Command::LEFT) == Result::Success);
     CHECK(cooldownLink.send(Command::RIGHT) == Result::Suppressed);
     CHECK(cooldownLink.send(Command::STOP) == Result::Success);
+}
+
+TEST_CASE("Serial connection failure reports the port and OS error") {
+    HapticLink link;
+    std::ostringstream errors;
+    auto* previous = std::cerr.rdbuf(errors.rdbuf());
+    const bool opened = link.open("");
+    std::cerr.rdbuf(previous);
+
+    CHECK_FALSE(opened);
+    CHECK_FALSE(link.isOpen());
+    CHECK(errors.str().find("serial port ''") != std::string::npos);
+    CHECK(errors.str().find("(OS error ") != std::string::npos);
 }

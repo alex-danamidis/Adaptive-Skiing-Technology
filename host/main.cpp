@@ -1,5 +1,4 @@
 #include <algorithm>
-#include <charconv>
 #include <cstdint>
 #include <iostream>
 #include <fstream>
@@ -128,7 +127,7 @@ static CommandPrediction selectPrediction(const AudioInferenceResult& result, ve
     return classifyCommand(scores);
 }
 
-bool classify_file(const string& file_path, HapticLink& link, bool verbose){
+bool classify_file(const string& file_path, HapticLink& link){
     vector<int16_t> audio_buffer;
     if(!read_wav_file(file_path, audio_buffer)){
         cerr << "Skipping file: " << file_path << "\n";
@@ -146,20 +145,15 @@ bool classify_file(const string& file_path, HapticLink& link, bool verbose){
     const auto prediction = selectPrediction(result, scores);
     Command command = validateCommand(prediction);
 
-    if(verbose){
-        cout << "\nClassification Results: " << file_path << "\n";
-        const auto millis = [](int64_t micros) { return (micros + 500) / 1000; };
-        cout << "Timing: DSP " << millis(result.dspMicros) << "ms, inference "
-             << millis(result.inferenceMicros) << " ms, anomaly " << millis(result.anomalyMicros) << " ms\n\n";
+    cout << "\nClassification Results: " << file_path << "\n";
+    const auto millis = [](int64_t micros) { return (micros + 500) / 1000; };
+    cout << "Timing: DSP " << millis(result.dspMicros) << "ms, inference "
+         << millis(result.inferenceMicros) << " ms\n\n";
 
-        for(const auto& score : scores){
-            cout << " " << left << setw(12) << score.label << ": " << fixed << setprecision(3) << score.confidence << "\n";
-        }
-        cout << "\nPredicted Command: [" << prediction.label << "] (confidence: " << fixed << setprecision(1) << (prediction.confidence * 100.0f) << "%)\n";
+    for(const auto& score : scores){
+        cout << " " << left << setw(12) << score.label << ": " << fixed << setprecision(3) << score.confidence << "\n";
     }
-    else{
-        cout << left << setw(35) << fs::path(file_path).filename().string() << " -> [" << setw(8) << prediction.label << "] " << fixed << setprecision(1) << (prediction.confidence * 100.0f) << "%\n";
-    }
+    cout << "\nPredicted Command: [" << prediction.label << "] (confidence: " << fixed << setprecision(1) << (prediction.confidence * 100.0f) << "%)\n";
 
     if (command == Command::INVALID) {
         cout << "Command rejected.\n";
@@ -171,6 +165,7 @@ bool classify_file(const string& file_path, HapticLink& link, bool verbose){
 
 namespace {
 using namespace std::chrono_literals;
+constexpr auto kListeningLimit = 30s;
 
 Command liveCommandEvent(const CommandPrediction& prediction, Command& previous, bool verbose) {
     const auto command = validateCommand(prediction);
@@ -197,10 +192,9 @@ Command liveCommandEvent(const CommandPrediction& prediction, Command& previous,
 // Inject input, time, and dispatch for session tests.
 template<class ReadKey, class Now, class Send>
 pair<Key, bool> listenSession(MicrophoneCapture& capture, vector<int16_t>& samples,
-                              chrono::milliseconds limit, bool verbose, const SpeakerFeedback& speaker,
+                              bool verbose, const SpeakerFeedback& speaker,
                               ReadKey readKey, Now now, Send send) {
     AudioFilter filter;
-    filter.reset();
     string error;
     if (!beginContinuousSession()) {
         cerr << "Could not initialize continuous inference.\n";
@@ -212,6 +206,7 @@ pair<Key, bool> listenSession(MicrophoneCapture& capture, vector<int16_t>& sampl
         return {Key::None, false};
     }
 
+    // Give the session its full listening time after the device starts.
     const auto started = now();
     auto lastDelivery = started;
     vector<CommandPrediction> scores;
@@ -221,7 +216,7 @@ pair<Key, bool> listenSession(MicrophoneCapture& capture, vector<int16_t>& sampl
     bool serialFailed = false;
     const auto pollActive = [&] {
         key = readKey(true);
-        expired = chrono::duration_cast<chrono::milliseconds>(now() - started) >= limit;
+        expired = now() - started >= kListeningLimit;
         return key == Key::None && !expired;
     };
     const auto captureHealthy = [&] {
@@ -233,7 +228,7 @@ pair<Key, bool> listenSession(MicrophoneCapture& capture, vector<int16_t>& sampl
         return true;
     };
     if (key == Key::None) {
-        cout << "Listening (limit " << limit.count() << " ms). Space stops. Q exits.\n" << flush;
+        cout << "Listening (limit " << kListeningLimit.count() << " s). Space stops. Q exits.\n" << flush;
     }
 
     while (key == Key::None && pollActive()) {
@@ -300,7 +295,7 @@ pair<Key, bool> listenSession(MicrophoneCapture& capture, vector<int16_t>& sampl
     return {key, serialFailed};
 }
 
-int runListening(chrono::milliseconds limit, bool verbose, const string& port) {
+int runListening(bool verbose, const string& port) {
     const auto& model = audioModelInfo();
     if (model.sampleRate != kMicrophoneSampleRate) {
         cerr << "The microphone and model sample rates differ.\n";
@@ -329,7 +324,7 @@ int runListening(chrono::milliseconds limit, bool verbose, const string& port) {
         }
         if (key == Key::Space) {
             const auto [sessionKey, serialFailed] = listenSession(
-                capture, samples, limit, verbose, speaker,
+                capture, samples, verbose, speaker,
                 [&](bool allowSpace) { return keyboard.read(allowSpace); },
                 [] { return chrono::steady_clock::now(); },
                 [&](Command command) { return link.send(command, verbose); });
@@ -350,72 +345,57 @@ int runListening(chrono::milliseconds limit, bool verbose, const string& port) {
 } // namespace
 
 int main(int argc, char **argv) {
-    string target_path = "";
-    string port = "";
-    bool directoryRequested = false;
+    string target_path;
+    string port;
     bool listen = false;
     bool verbose = false;
-    bool fileModeRequested = false;
-    bool unknownOption = false;
-    bool hasSessionLimit = false;
-    chrono::milliseconds sessionLimit{10000};
 
+    const auto hasPathValue = [&](int index) {
+        return index < argc && argv[index][0] != '\0' && argv[index][0] != '-';
+    };
     for(int i = 1; i < argc; i++){
         const string_view arg = argv[i];
-        const bool directoryOption = arg == "-d" || arg == "--dir";
-        if(directoryOption || arg == "-f" || arg == "--file"){
-            if(i + 1 == argc){
-                cerr << "Error: " << arg << " requires a "
-                     << (directoryOption ? "directory" : "file") << " path.\n";
+        const bool fileOption = arg == "-f" || arg == "--file";
+        const bool positionalPath = !arg.empty() && arg.front() != '-';
+        if(fileOption || positionalPath){
+            if(!positionalPath && !hasPathValue(i + 1)){
+                cerr << "Error: " << arg << " requires a file path.\n";
                 return 1;
             }
-            target_path = argv[++i];
-            directoryRequested = directoryOption;
-            fileModeRequested = true;
+            if(!target_path.empty()){
+                cerr << "Error: Specify only one WAV input path.\n";
+                return 1;
+            }
+            target_path = positionalPath ? argv[i] : argv[++i];
         }else if(arg == "-p" || arg == "--port"){
-            if(i + 1 < argc && argv[i + 1][0] != '\0' && string_view(argv[i + 1]) != "--listen"){
-                port = argv[++i];
-            }
-            else{
-                cerr << "Error: " << argv[i] << " requires a serial port (e.g. /dev/ttyACM0 or COM5).\n";
+            if(!hasPathValue(i + 1)){
+                cerr << "Error: " << arg << " requires a serial port (e.g. /dev/ttyACM0 or COM5).\n";
                 return 1;
             }
+            if(!port.empty()){
+                cerr << "Error: Specify only one serial port.\n";
+                return 1;
+            }
+            port = argv[++i];
         }else if(arg == "--listen"){
             listen = true;
         }else if(arg == "--verbose"){
             verbose = true;
-        }else if(arg == "--session-ms"){
-            if(i + 1 == argc || hasSessionLimit){
-                cerr << "Error: Use --session-ms once with a positive integer.\n";
-                return 1;
-            }
-            const string_view value = argv[++i];
-            chrono::milliseconds::rep count{};
-            const auto parsed = from_chars(value.data(), value.data() + value.size(), count);
-            if(parsed.ec != errc{} || parsed.ptr != value.data() + value.size() || count <= 0){
-                cerr << "Error: --session-ms requires a positive integer.\n";
-                return 1;
-            }
-            sessionLimit = chrono::milliseconds{count};
-            hasSessionLimit = true;
-        }else if(argv[i][0] != '-'){
-            target_path = argv[i];
-            fileModeRequested = true;
+        }else if(arg.empty()){
+            cerr << "Error: Empty argument.\n";
+            return 1;
         }else{
-            unknownOption = true;
+            cerr << "Error: Unknown argument '" << arg << "'.\n";
+            return 1;
         }
     }
 
     if(listen){
-        if(fileModeRequested || unknownOption){
-            cerr << "Error: --listen accepts only --session-ms, --verbose, and --port. WAV paths are file-mode arguments.\n";
+        if(!target_path.empty()){
+            cerr << "Error: --listen accepts only --verbose and --port. WAV paths are file-mode arguments.\n";
             return 1;
         }
-        return runListening(sessionLimit, verbose, port);
-    }
-    if(hasSessionLimit){
-        cerr << "Error: --session-ms requires --listen.\n";
-        return 1;
+        return runListening(verbose, port);
     }
     if(verbose){
         cerr << "Error: --verbose requires --listen.\n";
@@ -424,22 +404,18 @@ int main(int argc, char **argv) {
 
     if(target_path.empty()){
         cerr << "Usage:\n"; 
-        cerr << " Single file: " << argv[0] << " -f <path_to_wav_file>\n";
-        cerr << " Directory: " << argv[0] << " -d <path_to_directory>\n";
-        cerr << " Live listening: " << argv[0] << " --listen [--session-ms 10000] [--verbose] [-p PORT]\n";
+        cerr << " Single file: " << argv[0] << " -f <path_to_wav_file> [-p PORT]\n";
+        cerr << " Live listening: " << argv[0] << " --listen [--verbose] [-p PORT]\n";
         cerr << "   --verbose shows predictions, command decisions, and cooldown diagnostics.\n";
         cerr << "Example:\n"; 
         cerr << " " << argv[0] << " -f testWavs/goSampleTrained.wav\n";
-        cerr << " " << argv[0] << " -d testWavs/\n";
         return 1;
     }
 
     std::error_code pathError;
     const auto targetStatus = fs::status(target_path, pathError);
-    const bool targetIsDirectory = fs::is_directory(targetStatus);
-    if(pathError || (!targetIsDirectory && (directoryRequested || !fs::is_regular_file(targetStatus)))){
-        cerr << "Error: Could not use " << target_path << " as "
-             << (directoryRequested ? "a WAV directory" : "a WAV file or directory") << ".";
+    if(pathError || !fs::is_regular_file(targetStatus)){
+        cerr << "Error: Could not use " << target_path << " as a WAV file.";
         if(pathError) cerr << " " << pathError.message();
         cerr << '\n';
         return 1;
@@ -448,32 +424,5 @@ int main(int argc, char **argv) {
     if(!port.empty() && !link.open(port)){
         return 1;
     }
-    if(!targetIsDirectory){
-        return classify_file(target_path, link, true) ? 0 : 1;
-    }
-
-    cout << "\nProcessing Directory: " << target_path << "\n";
-    link.setCooldownMs(0);
-    size_t processed = 0;
-    size_t failed = 0;
-    for(fs::directory_iterator entry(target_path, pathError), end; !pathError && entry != end;
-        entry.increment(pathError)){
-        if(entry->path().extension() != ".wav") continue;
-        std::error_code entryError;
-        const bool regularFile = entry->is_regular_file(entryError);
-        if(entryError){
-            cerr << "Error: Could not inspect " << entry->path() << ": " << entryError.message() << '\n';
-            ++failed;
-        } else if(regularFile){
-            if(classify_file(entry->path().string(), link, false)) ++processed;
-            else ++failed;
-            if(link.isOpen()) std::this_thread::sleep_for(std::chrono::milliseconds(2000));
-        }
-    }
-    if(pathError){
-        cerr << "Error: Could not enumerate " << target_path << ": " << pathError.message() << '\n';
-    }
-    cout << "\nCompleted processing " << processed << " files.\n";
-    if(failed != 0) cerr << "Failed to process " << failed << " WAV file(s).\n";
-    return pathError || failed != 0 ? 1 : 0;
+    return classify_file(target_path, link) ? 0 : 1;
 }
