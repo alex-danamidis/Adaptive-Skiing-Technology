@@ -11,9 +11,9 @@ OUTPUT_PATH := $(BUILD_PATH)
 OBJECT_PATH := $(OUTPUT_PATH)/obj/ei-deploy-6
 BUILD_RULES := $(lastword $(MAKEFILE_LIST))
 
-HOST_SOURCES = $(addprefix host/,main.cpp commands.cpp haptic_link.cpp keyboard_input.cpp microphone.cpp audio_filter.cpp audio_inference.cpp speaker_feedback.cpp)
+HOST_SOURCES = $(addprefix src/,main.cpp commands.cpp haptic_link.cpp keyboard_input.cpp microphone.cpp audio_filter.cpp voice_recognition.cpp speaker_feedback.cpp audio_stream.cpp)
 
-CFLAGS += -I. -Ihost -Itools -I$(MODEL_DIR)
+CFLAGS += -I. -Isrc -Itools -I$(MODEL_DIR)
 
 # C and C++ Compiler flags
 CFLAGS += -Wall						# Include all warnings
@@ -86,8 +86,8 @@ objects = $(addprefix $(OBJECT_PATH)/,$(addsuffix .o,$(1)))
 
 MODEL_OBJECTS := $(call objects,$(CSOURCES) $(CXXSOURCES) $(CCSOURCES))
 HOST_OBJECTS := $(call objects,$(HOST_SOURCES))
-REPLAY_OBJECTS := $(call objects,tools/replay_audio.cpp host/audio_inference.cpp host/microphone.cpp)
-TEST_SOURCES := tests/test_audio_inference.cpp tests/test_microphone_stream.cpp tests/test_commands.cpp tests/test_haptics.cpp tests/test_audio_filter.cpp
+REPLAY_OBJECTS := $(call objects,tools/replay_audio.cpp src/voice_recognition.cpp src/microphone.cpp)
+TEST_SOURCES := tests/test_voice_recognition.cpp tests/test_microphone_stream.cpp tests/test_commands.cpp tests/test_haptics.cpp tests/test_audio_filter.cpp
 TEST_OBJECTS := $(call objects,$(TEST_SOURCES))
 
 OBJECTS := $(sort $(MODEL_OBJECTS) $(HOST_OBJECTS) $(REPLAY_OBJECTS) $(TEST_OBJECTS))
@@ -103,7 +103,7 @@ endif
 
 APP := $(OUTPUT_PATH)/$(NAME)$(EXE_EXT)
 REPLAY := $(OUTPUT_PATH)/replay_audio$(EXE_EXT)
-AUDIO_TEST := $(OUTPUT_PATH)/test_audio_inference$(EXE_EXT)
+AUDIO_TEST := $(OUTPUT_PATH)/test_voice_recognition$(EXE_EXT)
 MICROPHONE_TEST := $(OUTPUT_PATH)/test_microphone_stream$(EXE_EXT)
 COMMANDS_TEST := $(OUTPUT_PATH)/test_commands$(EXE_EXT)
 HAPTICS_TEST := $(OUTPUT_PATH)/test_haptics$(EXE_EXT)
@@ -113,8 +113,8 @@ EXECUTABLES := $(APP) $(REPLAY) $(TEST_EXECUTABLES)
 MODEL_EXECUTABLES := $(APP) $(REPLAY) $(AUDIO_TEST) $(MICROPHONE_TEST)
 
 .DEFAULT_GOAL := all
-HOST_TEST_TARGETS := test_audio_inference test_microphone_stream test_commands test_haptics test_audio_filter
-.PHONY: all app replay_audio test $(HOST_TEST_TARGETS) clean
+HOST_TEST_TARGETS := test_voice_recognition test_microphone_stream test_commands test_haptics test_audio_filter
+.PHONY: all app replay_audio test $(HOST_TEST_TARGETS) test_audio_inference clean
 
 all: app
 app: $(APP)
@@ -123,8 +123,10 @@ replay_audio: $(REPLAY)
 test: $(TEST_EXECUTABLES)
 	$(MAKE) -k $(HOST_TEST_TARGETS)
 
-test_audio_inference: $(AUDIO_TEST)
+test_voice_recognition: $(AUDIO_TEST)
 	$(AUDIO_TEST)
+
+test_audio_inference: test_voice_recognition
 
 test_microphone_stream: $(MICROPHONE_TEST)
 	$(MICROPHONE_TEST)
@@ -150,7 +152,7 @@ endif
 DEPFLAGS = -MMD -MP -MF "$(@:.o=.d)"
 CXX_COMPILE_FLAGS = $(CFLAGS) $(CXXFLAGS)
 
-$(call objects,host/microphone.cpp): private CXX_COMPILE_FLAGS = $(filter-out -DNDEBUG,$(CFLAGS)) $(CXXFLAGS) $(AUDIO_THREAD_FLAGS)
+$(call objects,src/microphone.cpp): private CXX_COMPILE_FLAGS = $(filter-out -DNDEBUG,$(CFLAGS)) $(CXXFLAGS) $(AUDIO_THREAD_FLAGS)
 $(call objects,tests/test_microphone_stream.cpp): private CXX_COMPILE_FLAGS += $(AUDIO_THREAD_FLAGS)
 
 $(OBJECT_PATH)/%.c.o: %.c $(BUILD_RULES) | $$(@D)
@@ -164,12 +166,12 @@ $(OBJECT_PATH)/%.cpp.o: %.cpp $(BUILD_RULES) | $$(@D)
 
 $(APP): $(HOST_OBJECTS) $(MODEL_OBJECTS)
 $(REPLAY): $(REPLAY_OBJECTS) $(MODEL_OBJECTS)
-$(AUDIO_TEST): $(call objects,tests/test_audio_inference.cpp) $(MODEL_OBJECTS)
+$(AUDIO_TEST): $(call objects,tests/test_voice_recognition.cpp) $(MODEL_OBJECTS)
 # This test includes the app and microphone implementation and supplies device and speaker stubs.
-$(MICROPHONE_TEST): $(call objects,tests/test_microphone_stream.cpp host/audio_filter.cpp host/audio_inference.cpp host/keyboard_input.cpp host/commands.cpp host/haptic_link.cpp) $(MODEL_OBJECTS)
-$(COMMANDS_TEST): $(call objects,tests/test_commands.cpp) $(call objects,host/commands.cpp)
-$(HAPTICS_TEST): $(call objects,tests/test_haptics.cpp) $(call objects,host/haptic_link.cpp)
-$(AUDIO_FILTER_TEST): $(call objects,tests/test_audio_filter.cpp host/audio_filter.cpp)
+$(MICROPHONE_TEST): $(call objects,tests/test_microphone_stream.cpp src/audio_filter.cpp src/voice_recognition.cpp src/keyboard_input.cpp src/commands.cpp src/haptic_link.cpp src/audio_stream.cpp) $(MODEL_OBJECTS)
+$(COMMANDS_TEST): $(call objects,tests/test_commands.cpp) $(call objects,src/commands.cpp)
+$(HAPTICS_TEST): $(call objects,tests/test_haptics.cpp) $(call objects,src/haptic_link.cpp)
+$(AUDIO_FILTER_TEST): $(call objects,tests/test_audio_filter.cpp src/audio_filter.cpp)
 
 $(APP) $(REPLAY) $(MICROPHONE_TEST): private AUDIO_LINK_FLAGS = $(AUDIO_THREAD_FLAGS) $(AUDIO_LIBS)
 $(EXECUTABLES): $(BUILD_RULES) | $(OUTPUT_PATH)

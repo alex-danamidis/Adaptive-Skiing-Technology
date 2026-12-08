@@ -2,7 +2,7 @@
 #include "third_party/doctest/doctest.h"
 
 // Compile the adapter here to test private SDK result handling without a public fault hook.
-#include "../host/audio_inference.cpp"
+#include "../src/voice_recognition.cpp"
 
 #include <limits>
 

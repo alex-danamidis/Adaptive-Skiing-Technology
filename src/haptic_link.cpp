@@ -22,16 +22,6 @@ static std::error_code lastSerialError() {
 #endif
 }
 
-char commandToByte(Command cmd) {
-    switch (cmd) {
-        case Command::LEFT:  return '1';
-        case Command::RIGHT: return '2';
-        case Command::STOP:  return '3';
-        case Command::GO:    return '4';
-        default:             return 0;
-    }
-}
-
 static const char* commandName(Command cmd) {
     switch (cmd) {
         case Command::LEFT:  return "LEFT";
@@ -42,7 +32,8 @@ static const char* commandName(Command cmd) {
     }
 }
 
-bool HapticLink::open(const std::string& port, [[maybe_unused]] bool nonblocking) {
+bool HapticLink::open(const std::string& port, [[maybe_unused]] bool nonblocking,
+                      bool streaming) {
     close();
     const auto reportFailure = [&](const char* operation) {
         const auto error = lastSerialError();
@@ -81,7 +72,8 @@ bool HapticLink::open(const std::string& port, [[maybe_unused]] bool nonblocking
         return false;
     }
     COMMTIMEOUTS to = {};
-    to.WriteTotalTimeoutConstant = 200;
+    to.ReadIntervalTimeout = streaming ? MAXDWORD : 0;
+    to.WriteTotalTimeoutConstant = streaming ? 20 : 200;
     if (!SetCommTimeouts(h, &to)) {
         reportFailure("set serial timeouts for");
         CloseHandle(h);
@@ -89,7 +81,7 @@ bool HapticLink::open(const std::string& port, [[maybe_unused]] bool nonblocking
     }
     handle_ = reinterpret_cast<intptr_t>(h);
 #else
-    const int flags = O_RDWR | O_NOCTTY | (nonblocking ? O_NONBLOCK : 0);
+    const int flags = O_RDWR | O_NOCTTY | ((nonblocking || streaming) ? O_NONBLOCK : 0);
     int fd = ::open(port.c_str(), flags);
     if (fd < 0) {
         reportFailure("open");
@@ -108,6 +100,10 @@ bool HapticLink::open(const std::string& port, [[maybe_unused]] bool nonblocking
     tty.c_cflag &= ~CRTSCTS;
 #endif
     tty.c_iflag &= ~(IXON | IXOFF | IXANY);
+    if (streaming) {
+        tty.c_cc[VMIN] = 1;
+        tty.c_cc[VTIME] = 0;
+    }
     if (cfsetispeed(&tty, B115200) != 0 || cfsetospeed(&tty, B115200) != 0 ||
         tcsetattr(fd, TCSANOW, &tty) != 0) {
         reportFailure("set serial settings for");
@@ -120,6 +116,36 @@ bool HapticLink::open(const std::string& port, [[maybe_unused]] bool nonblocking
     std::this_thread::sleep_for(std::chrono::seconds(2));
     std::cout << "[haptic] connected to " << port << "\n";
     return true;
+}
+
+int HapticLink::readBytes(std::uint8_t* data, std::size_t count) {
+#ifdef _WIN32
+    DWORD received = 0;
+    if (!ReadFile(reinterpret_cast<HANDLE>(handle_), data, static_cast<DWORD>(count), &received, nullptr)) return -1;
+    return static_cast<int>(received);
+#else
+    const auto received = ::read(handle_, data, count);
+    if (received < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+    return static_cast<int>(received);
+#endif
+}
+
+int HapticLink::writeRaw(const std::uint8_t* data, std::size_t count) {
+#ifdef _WIN32
+    DWORD written = 0;
+    if (!WriteFile(reinterpret_cast<HANDLE>(handle_), data, static_cast<DWORD>(count), &written, nullptr)) return -1;
+    return static_cast<int>(written);
+#else
+    return static_cast<int>(::write(handle_, data, count));
+#endif
+}
+
+int HapticLink::writeBytes(const std::uint8_t* data, std::size_t count) {
+    const auto written = writeRaw(data, count);
+#ifndef _WIN32
+    if (written < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+#endif
+    return written;
 }
 
 void HapticLink::close() {
@@ -137,7 +163,7 @@ HapticLink::SendResult HapticLink::send(Command cmd, bool showCooldown) {
     if (byte == 0) return SendResult::Failed;
 
     const auto now = std::chrono::steady_clock::now();
-    if (has_last_ && cmd != Command::STOP) {
+    if (has_last_ && waitsForCooldown(cmd)) {
         if (now - last_sent_ < std::chrono::milliseconds(cooldown_ms_)) {
             if (showCooldown) {
                 std::cout << "[haptic] " << commandName(cmd) << " suppressed (cooldown)\n";
@@ -149,15 +175,10 @@ HapticLink::SendResult HapticLink::send(Command cmd, bool showCooldown) {
     if (!isOpen()) {
         std::cout << "[haptic] (dry run) " << commandName(cmd) << " -> '" << byte << "'\n";
     } else {
-#ifdef _WIN32
-        DWORD written = 0;
-        const bool failed = !WriteFile(reinterpret_cast<HANDLE>(handle_), &byte, 1, &written, nullptr);
-#else
-        const auto written = ::write(static_cast<int>(handle_), &byte, 1);
-        const bool failed = written < 0;
-#endif
+        const auto wireByte = static_cast<std::uint8_t>(byte);
+        const auto written = writeRaw(&wireByte, 1);
         // A short write does not necessarily set an OS error.
-        if (failed) {
+        if (written < 0) {
             const auto error = lastSerialError();
             std::cerr << "[haptic] serial write failed for " << commandName(cmd) << ": "
                       << error.message() << " (OS error " << error.value() << ")\n";
