@@ -2,6 +2,8 @@
 
 AST recognizes spoken skiing commands from the computer's microphone. Inference runs on the computer by default or on the instructor ESP32-S3 in embedded mode. The instructor sends commands to the wrist haptic unit over ESP-NOW.
 
+See [ARCHITECTURE.md](ARCHITECTURE.md) for an overview of the system architecture, processing pipelines, and module responsibilities.
+
 ## Build
 
 Run host commands from the repository root. Use a C++17 toolchain and GNU Make 4.x. The model, miniaudio, and doctest are included.
