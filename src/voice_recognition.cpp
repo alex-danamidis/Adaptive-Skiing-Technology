@@ -1,4 +1,4 @@
-#include "audio_inference.h"
+#include "voice_recognition.h"
 
 #include "edge-impulse-sdk/classifier/ei_run_classifier.h"
 

@@ -2,7 +2,7 @@
 #include "third_party/doctest/doctest.h"
 
 #include "audio_filter.h"
-#include "audio_inference.h"
+#include "voice_recognition.h"
 #include "speaker_feedback.h"
 
 #define MA_NO_NULL
@@ -151,7 +151,7 @@ void SpeakerFeedback::speakCommand(Command command) const {
 #define ma_device_is_started testDeviceIsStarted
 #define ma_device_stop testDeviceStop
 #define ma_device_uninit testDeviceUninit
-#include "../host/microphone.cpp"
+#include "../src/microphone.cpp"
 #undef ma_device_init
 #undef ma_device_start
 #undef ma_device_is_started
@@ -161,7 +161,7 @@ void SpeakerFeedback::speakCommand(Command command) const {
 // Exercise the app's session loop with scripted input while keeping the test's own entry point.
 #define main astApplicationMain
 #define classifySlice classifySessionTestSlice
-#include "../host/main.cpp"
+#include "../src/main.cpp"
 #undef classifySlice
 #undef main
 
@@ -634,9 +634,14 @@ TEST_CASE("App rejects invalid arguments before opening devices") {
         {{"--listen", "--bogus"}, "Unknown argument '--bogus'"},
         {{"-f"}, "-f requires a file path"},
         {{"--file", ""}, "--file requires a file path"},
-        {{"-d", "."}, "Unknown argument '-d'"},
+        {{"-d"}, "-d requires a directory path"},
+        {{"--dir", "--listen"}, "--dir requires a directory path"},
+        {{"-d", ".", "--listen"}, "WAV paths are file-mode arguments"},
+        {{"-d", ".", "-f", "one.wav"}, "Specify only one WAV input path"},
         {{"--port", "--verbose", "--listen"}, "--port requires a serial port"},
         {{"--listen", "-p", ""}, "-p requires a serial port"},
+        {{"--listen", "--embedded"}, "--embedded requires --listen and --port"},
+        {{"--embedded", "-p", "COM5", "file.wav"}, "--embedded requires --listen and --port"},
         {{"--listen", "--session-ms", "3000"}, "Unknown argument '--session-ms'"},
         {{"--verbose", "."}, "--verbose requires --listen"},
         {{"--listen", "."}, "WAV paths are file-mode arguments"},
@@ -659,6 +664,38 @@ TEST_CASE("App rejects invalid arguments before opening devices") {
         CHECK(astApplicationMain(static_cast<int>(argv.size()), argv.data()) == 1);
         CHECK(errors.str().find(invocation.diagnostic) != std::string::npos);
     }
+}
+
+TEST_CASE("Embedded framing preserves PCM and resynchronizes after an interrupted slice") {
+    namespace wire = embedded;
+    wire::Reader<wire::kSliceBytes> reader;
+    std::array<std::uint8_t, wire::kSliceBytes> pcm;
+    pcm.fill(wire::kDelimiter);
+    pcm[1] = wire::kEscape;
+    std::array<std::uint8_t, wire::encodedCapacity(wire::kSliceBytes)> frame;
+    const auto bytes = wire::encode(wire::Type::Slice, 42, 7, pcm.data(), frame.data());
+    for (std::size_t i = 0; i + 1 < bytes; ++i) reader.push(frame[i]);
+    REQUIRE(reader.push(frame[bytes - 1]) == wire::Read::Ready);
+    CHECK(reader.type() == wire::Type::Slice);
+    CHECK(reader.session() == 42);
+    CHECK(reader.sequence() == 7);
+    CHECK(std::equal(pcm.begin(), pcm.end(), reader.payload()));
+
+    // Corruption must invalidate the whole frame even when its length is intact.
+    frame[2] ^= 1;
+    for (std::size_t i = 0; i + 1 < bytes; ++i) reader.push(frame[i]);
+    CHECK(reader.push(frame[bytes - 1]) == wire::Read::Invalid);
+
+    for (std::size_t i = 0; i < 40; ++i) reader.push(frame[i]);
+    const auto endBytes = wire::encode(wire::Type::End, 42, 7, nullptr, frame.data());
+    CHECK(reader.push(frame[0]) == wire::Read::Invalid);
+    for (std::size_t i = 1; i + 1 < endBytes; ++i) reader.push(frame[i]);
+    REQUIRE(reader.push(frame[endBytes - 1]) == wire::Read::Ready);
+    CHECK(reader.type() == wire::Type::End);
+
+    const auto helloBytes = wire::encode(wire::Type::Hello, 0, 0, nullptr, frame.data());
+    CHECK(std::none_of(frame.begin(), frame.begin() + helloBytes,
+                       [](auto byte) { return byte >= '1' && byte <= '4'; }));
 }
 
 TEST_CASE_FIXTURE(SimulatedCapture, "Listening handles cancellation, dispatch, and feedback") {

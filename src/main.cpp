@@ -1,15 +1,34 @@
-#include <Arduino.h>
-#include <FS.h>
-#include <LittleFS.h>
+#include <algorithm>
+#include <cstdint>
+#include <iostream>
+#include <fstream>
 #include <vector>
 #include <string>
 #include <cstring>
-#include "edge-impulse-sdk/classifier/ei_run_classifier.h"
+#include <filesystem>
+#include <iomanip>
+#include <chrono>
+#include <thread>
+#include <string_view>
+#include <system_error>
+#include <utility>
+
+#include "audio_filter.h"
+#include "voice_recognition.h"
+#include "audio_stream.h"
+#include "usb_protocol.h"
+#include "speaker_feedback.h"
+#include "commands.h"
+#include "haptic_link.h" 
+#include "keyboard_input.h"
+#include "microphone.h"
+ 
 
 using namespace std;
-
+namespace fs = std::filesystem;
+// The loader expects a little-endian 44-byte header with data immediately after fmt.
 #pragma pack(push, 1)
-struct WavHeader {
+struct WavHeader{
     char riff[4];
     uint32_t overall_size;
     char wave[4];
@@ -25,164 +44,435 @@ struct WavHeader {
     uint32_t data_size;
 };
 #pragma pack(pop)
+static_assert(sizeof(WavHeader) == 44);
 
-struct AudioBufferSignal {
-    const float* buffer;
-    size_t total_samples;
-};
-
-AudioBufferSignal g_audio_signal = {nullptr, 0};
-
-// Pre-allocated buffer in 8MB PSRAM to prevent RAM exhaustion
-static float* psram_audio_buffer = nullptr;
-
-int raw_audio_signal_get_data(size_t offset, size_t length, float *out_ptr) {
-    for (size_t i = 0; i < length; i++) {
-        if ((offset + i) < g_audio_signal.total_samples) {
-            out_ptr[i] = g_audio_signal.buffer[offset + i];
-        } else {
-            out_ptr[i] = 0.0f;
-        }
-    }
-    return EIDSP_OK;
-}
-
-bool read_wav_file(const char* path, size_t& out_num_samples) {
-    File wav = LittleFS.open(path, "r");
-    if (!wav) {
-        Serial.printf("Error: Could not open file: %s\n", path);
+bool read_wav_file(const string& path, vector<int16_t>& pcm){
+    ifstream wav(path, ifstream::binary);
+    if(!wav.is_open()){
+        cerr << "Error: Could not open file: " << path << endl;
         return false;
     }
 
     WavHeader header;
-    if (wav.read(reinterpret_cast<uint8_t*>(&header), sizeof(WavHeader)) != sizeof(WavHeader)) {
-        Serial.printf("Error: File too short to contain a valid WAV header: %s\n", path);
-        wav.close();
+    wav.read(reinterpret_cast<char*>(&header), sizeof(WavHeader));
+    if(!wav){
+        cerr << "Error: File too short to contain a valid WAV header.\n";
         return false;
     }
 
-    if (strncmp(header.riff, "RIFF", 4) != 0 || strncmp(header.wave, "WAVE", 4) != 0) {
-        Serial.printf("Error: Not a valid RIFF/WAVE file: %s\n", path);
-        wav.close();
+    if(memcmp(header.riff, "RIFF", 4) != 0 || memcmp(header.wave, "WAVE", 4) != 0 ||
+       memcmp(header.fmt_chunk, "fmt ", 4) != 0 || header.length_fmt != 16 ||
+       memcmp(header.data_chunk, "data", 4) != 0){
+        cerr << "Error: Expected a canonical WAV header with fmt followed by data.\n";
         return false;
     }
 
-    if (header.channels != 1 || header.bits_per_sample != 16) {
-        Serial.printf("Error: Only 16-bit mono PCM WAV supported (found %d ch, %d bits)\n",
-                      header.channels, header.bits_per_sample);
-        wav.close();
+    if(header.format_type != 1 || header.channels != 1 || header.bits_per_sample != 16){
+        cerr << "Error: Only 16-bit mono PCM WAV files are supported.\n";
         return false;
     }
 
-    size_t num_samples = header.data_size / sizeof(int16_t);
-    if (num_samples > EI_CLASSIFIER_RAW_SAMPLE_COUNT * 2) {
-        num_samples = EI_CLASSIFIER_RAW_SAMPLE_COUNT * 2; // Cap to buffer limit
+    const auto& model = audioModelInfo();
+    if(header.sample_rate != model.sampleRate){
+        cerr << "Error: Expected sample rate " << model.sampleRate << " Hz, but file is " << header.sample_rate << " Hz.\n";
+        return false;
+    }
+    if(header.block_align != sizeof(int16_t) || header.byte_rate != model.sampleRate * sizeof(int16_t)){
+        cerr << "Error: WAV block alignment or byte rate is invalid.\n";
+        return false;
     }
 
-    // Read int16 chunks and convert to float inside PSRAM
-    int16_t temp_chunk[512];
-    size_t samples_read = 0;
-
-    while (samples_read < num_samples && wav.available()) {
-        size_t to_read = min((size_t)512, num_samples - samples_read);
-        size_t bytes_read = wav.read(reinterpret_cast<uint8_t*>(temp_chunk), to_read * sizeof(int16_t));
-        size_t actual_samples = bytes_read / sizeof(int16_t);
-        if (actual_samples == 0) break;
-
-        for (size_t i = 0; i < actual_samples; i++) {
-            psram_audio_buffer[samples_read + i] = static_cast<float>(temp_chunk[i]);
-        }
-        samples_read += actual_samples;
+    if(header.data_size == 0){
+        cerr << "Error: WAV has an empty PCM payload.\n";
+        return false;
+    }
+    if(header.data_size % sizeof(int16_t) != 0){
+        cerr << "Error: WAV has an odd-byte PCM payload.\n";
+        return false;
+    }
+    const auto expectedSize = static_cast<streamoff>(sizeof(WavHeader)) + header.data_size;
+    if(static_cast<streamoff>(header.overall_size) + 8 != expectedSize){
+        cerr << "Error: WAV RIFF size does not match the declared PCM payload.\n";
+        return false;
+    }
+    wav.seekg(0, ios::end);
+    const auto fileSize = wav.tellg();
+    if(fileSize < expectedSize){
+        cerr << "Error: WAV payload is truncated.\n";
+        return false;
+    }
+    if(fileSize != expectedSize){
+        cerr << "Error: WAV contains data beyond the declared PCM payload.\n";
+        return false;
+    }
+    wav.seekg(sizeof(WavHeader), ios::beg);
+    const auto sampleCount = static_cast<size_t>(header.data_size / sizeof(int16_t));
+    const auto samplesToRead = min(sampleCount, model.windowSamples);
+    // Read the first model window and leave zeros after short clips.
+    pcm.assign(model.windowSamples, 0);
+    if(!wav.read(reinterpret_cast<char*>(pcm.data()), samplesToRead * sizeof(int16_t))){
+        cerr << "Error: Could not read the WAV model window.\n";
+        return false;
     }
 
-    wav.close();
-    out_num_samples = samples_read;
+    cout << "Loaded " << sampleCount << " audio samples (" << static_cast<float>(sampleCount) / header.sample_rate << "s) from " << path << "\n";
     return true;
 }
 
-void classify_file(const char* file_path) {
-    size_t num_samples = 0;
-    if (!read_wav_file(file_path, num_samples)) {
-        return;
+static CommandPrediction selectPrediction(const AudioInferenceResult& result, vector<CommandPrediction>& scores) {
+    const auto& labels = audioModelInfo().labels;
+    scores.resize(labels.size());
+    for (size_t i = 0; i < labels.size(); ++i) {
+        scores[i].label = labels[i];
+        scores[i].confidence = result.scores[i];
+    }
+    return classifyCommand(scores);
+}
+
+bool classify_file(const string& file_path, HapticLink& link, bool detailed){
+    vector<int16_t> audio_buffer;
+    if(!read_wav_file(file_path, audio_buffer)){
+        cerr << "Skipping file: " << file_path << "\n";
+        return false;
     }
 
-    g_audio_signal.buffer = psram_audio_buffer;
-    g_audio_signal.total_samples = num_samples;
-
-    signal_t signal;
-    signal.total_length = EI_CLASSIFIER_RAW_SAMPLE_COUNT;
-    signal.get_data = &raw_audio_signal_get_data;
-
-    ei_impulse_result_t result = { 0 };
-    EI_IMPULSE_ERROR res = run_classifier(&signal, &result, false);
-    if (res != EI_IMPULSE_OK) {
-        Serial.printf("Error: run_classifier failed on %s (code %d)\n", file_path, res);
-        return;
+    const auto result = classifyWindow(audio_buffer.data(), audio_buffer.size());
+    if(result.status != AudioInferenceStatus::Prediction){
+        cerr << "Error: WAV inference failed (adapter error " << static_cast<int>(result.error)
+             << ", SDK status " << result.sdkError << ").\n";
+        return false;
     }
 
-    const char* top_label = "";
-    float top_score = 0.0f;
+    vector<CommandPrediction> scores;
+    const auto prediction = selectPrediction(result, scores);
+    Command command = validateCommand(prediction);
 
-    for (size_t i = 0; i < EI_CLASSIFIER_LABEL_COUNT; i++) {
-        if (result.classification[i].value > top_score) {
-            top_score = result.classification[i].value;
-            top_label = result.classification[i].label;
+    if (detailed) {
+        cout << "\nClassification Results: " << file_path << "\n";
+        const auto millis = [](int64_t micros) { return (micros + 500) / 1000; };
+        cout << "Timing: DSP " << millis(result.dspMicros) << "ms, inference "
+             << millis(result.inferenceMicros) << " ms\n\n";
+
+        for (const auto& score : scores) {
+            cout << " " << left << setw(12) << score.label << ": " << fixed << setprecision(3) << score.confidence << "\n";
+        }
+        cout << "\nPredicted Command: [" << prediction.label << "] (confidence: " << fixed << setprecision(1)
+             << (prediction.confidence * 100.0f) << "%)\n";
+    } else {
+        cout << left << setw(35) << fs::path(file_path).filename().string() << " -> [" << setw(8)
+             << prediction.label << "] " << fixed << setprecision(1) << (prediction.confidence * 100.0f) << "%\n";
+    }
+
+    if (command == Command::INVALID) {
+        cout << "Command rejected.\n";
+        return true;
+    }
+    cout << "Command accepted.\n";
+    return link.send(command) != HapticLink::SendResult::Failed;
+}
+
+namespace {
+using namespace std::chrono_literals;
+constexpr auto kListeningLimit = 30s;
+
+Command liveCommandEvent(const CommandPrediction& prediction, Command& previous, bool verbose) {
+    const auto command = validateCommand(prediction);
+    const bool fresh = isNewCommand(command, previous);
+    if (verbose) {
+        cout << prediction.label << " " << fixed << setprecision(1)
+             << prediction.confidence * 100.0f << "% - ";
+    }
+    if (command == Command::INVALID) {
+        if (verbose) cout << "Rejected\n" << flush;
+        return Command::INVALID;
+    }
+    if (!fresh) {
+        if (verbose) cout << "Duplicate\n" << flush;
+        return Command::INVALID;
+    }
+    if (verbose) cout << "Accepted\n" << flush;
+    return command;
+}
+
+// Inject input, time, and dispatch for session tests.
+template<class ReadKey, class Now, class Send>
+pair<Key, bool> listenSession(MicrophoneCapture& capture, vector<int16_t>& samples,
+                              bool verbose, const SpeakerFeedback& speaker,
+                              ReadKey readKey, Now now, Send send) {
+    AudioFilter filter;
+    string error;
+    if (!beginContinuousSession()) {
+        cerr << "Could not initialize continuous inference.\n";
+        return {Key::None, false};
+    }
+    if (!capture.start(error)) {
+        endContinuousSession();
+        cerr << error << '\n';
+        return {Key::None, false};
+    }
+
+    // Give the session its full listening time after the device starts.
+    const auto started = now();
+    auto lastDelivery = started;
+    vector<CommandPrediction> scores;
+    auto previous = Command::INVALID;
+    Key key = readKey(false); // Ignore Space queued during startup, while still observing Q.
+    bool expired = false;
+    bool serialFailed = false;
+    const auto pollActive = [&] {
+        key = readKey(true);
+        expired = now() - started >= kListeningLimit;
+        return key == Key::None && !expired;
+    };
+    const auto captureHealthy = [&] {
+        const auto health = capture.health();
+        if (health != CaptureReadStatus::Ready) {
+            error = captureReadError(health);
+            return false;
+        }
+        return true;
+    };
+    if (key == Key::None) {
+        cout << "Listening (limit " << kListeningLimit.count() << " s). Space stops. Q exits.\n" << flush;
+    }
+
+    while (key == Key::None && pollActive()) {
+        const auto read = capture.tryReadSlice(samples.data(), samples.size());
+        if (read == CaptureReadStatus::Pending) {
+            if (now() - lastDelivery >= 2s) {
+                error = "No complete microphone slice arrived for two seconds.";
+                break;
+            }
+            this_thread::sleep_for(2ms);
+            continue;
+        }
+        if (read != CaptureReadStatus::Ready) {
+            error = captureReadError(read);
+            break;
+        }
+        lastDelivery = now();
+        if (!pollActive()) {
+            break;
+        }
+
+        filter.process(samples.data(), samples.size());
+        const auto result = classifySlice(samples.data(), samples.size());
+        // Input, time, and capture health may have changed during the blocking SDK call.
+        if (!pollActive() || !captureHealthy()) {
+            break;
+        }
+        if (result.status == AudioInferenceStatus::Error) {
+            error = "Continuous inference failed (adapter error " + to_string(static_cast<int>(result.error)) +
+                    ", SDK status " + to_string(result.sdkError) + ").";
+            break;
+        }
+        if (result.status == AudioInferenceStatus::Prediction) {
+            const auto command = liveCommandEvent(selectPrediction(result, scores), previous, verbose);
+            if (command != Command::INVALID) {
+                // Verbose output can block. Recheck session state before dispatch.
+                if (!pollActive() || !captureHealthy()) {
+                    break;
+                }
+                const auto sendResult = send(command);
+                if (sendResult == HapticLink::SendResult::Failed) {
+                    error = "Serial dispatch failed.";
+                    serialFailed = true;
+                    break;
+                }
+                if (sendResult == HapticLink::SendResult::Success) {
+                    speaker.speakCommand(command);
+                }
+                cout << flush;
+            }
         }
     }
 
-    Serial.printf("%-30s -> [%-8s] %.1f%% (DSP: %dms, NN: %dms)\n",
-                  file_path, top_label, top_score * 100.0f,
-                  result.timing.dsp, result.timing.classification);
+    string stopError;
+    const bool stopped = capture.stop(stopError);
+    endContinuousSession();
+    if (!error.empty() || !stopped) {
+        cerr << "Listening stopped. " << (error.empty() ? stopError : error) << '\n';
+    } else if (key == Key::None && expired) {
+        cout << "Listening limit reached.\n";
+    } else if (key == Key::Space) {
+        cout << "Listening stopped.\n";
+    }
+    return {key, serialFailed};
 }
 
-void classify_directory(const char* dirname) {
-    Serial.printf("\n--- Processing ESP32 LittleFS Directory: %s ---\n", dirname);
-    File root = LittleFS.open(dirname);
-    if (!root || !root.isDirectory()) {
-        Serial.println("Error: Failed to open directory");
-        return;
+int runListening(bool verbose, const string& port, bool embeddedInference) {
+    const auto& model = audioModelInfo();
+    if (model.sampleRate != kMicrophoneSampleRate) {
+        cerr << "The microphone and model sample rates differ.\n";
+        return 1;
+    }
+    if (embeddedInference && model.sliceSamples != embedded::kSliceSamples) {
+        cerr << "The model and instructor slice sizes differ.\n";
+        return 1;
     }
 
-    int count = 0;
-    File file = root.openNextFile();
-    while (file) {
-        String filename = String(file.name());
-        if (!file.isDirectory() && filename.endsWith(".wav")) {
-            String full_path = "/" + filename;
-            file.close(); // Close handle before read_wav_file opens it
-            classify_file(full_path.c_str());
-            count++;
-        } else {
-            file.close();
+    Keyboard keyboard;
+    if (!keyboard.open()) {
+        cerr << "Live listening requires a usable console or terminal.\n";
+        return 1;
+    }
+
+    HapticLink link; // Keep the port and cooldown across sessions.
+    if (!port.empty() && !link.open(port, true, embeddedInference)) {
+        return 1;
+    }
+    SpeakerFeedback speaker;
+
+    MicrophoneCapture capture(model.sliceSamples);
+    vector<int16_t> samples(model.sliceSamples);
+    auto key = keyboard.read(false);
+    while (key != Key::Quit && key != Key::Error) {
+        cout << "Ready. Space starts listening. Q exits.\n" << flush;
+        while ((key = keyboard.read()) == Key::None) {
+            this_thread::sleep_for(5ms);
         }
-        file = root.openNextFile();
+        if (key == Key::Space) {
+            const auto [sessionKey, serialFailed] = embeddedInference
+                ? listenEmbeddedSession(keyboard, capture, link, speaker, verbose)
+                : listenSession(
+                capture, samples, verbose, speaker,
+                [&](bool allowSpace) { return keyboard.read(allowSpace); },
+                [] { return chrono::steady_clock::now(); },
+                [&](Command command) { return link.send(command, verbose); });
+            if (serialFailed) return 1;
+            key = sessionKey;
+            if (key != Key::Quit && key != Key::Error) {
+                key = keyboard.discardQueuedSpace();
+            }
+        }
     }
-    Serial.printf("Completed processing %d files on ESP32-S3.\n", count);
+    if (key == Key::Error) {
+        cerr << "Could not read keyboard input.\n";
+        return 1;
+    }
+    cout << "Exiting.\n";
+    return 0;
 }
+} // namespace
 
-void setup() {
-    Serial.begin(115200);
-    delay(2000); // Allow time to open Serial Monitor
-    Serial.println("\n=== ESP32-S3-N16R8 WAV Batch Classifier ===");
+int main(int argc, char **argv) {
+    string target_path;
+    string port;
+    bool directoryRequested = false;
+    bool listen = false;
+    bool verbose = false;
+    bool embeddedInference = false;
 
-    // Allocate reusable float buffer in 8MB PSRAM
-    psram_audio_buffer = (float*)ps_malloc(EI_CLASSIFIER_RAW_SAMPLE_COUNT * 2 * sizeof(float));
-    if (!psram_audio_buffer) {
-        psram_audio_buffer = (float*)malloc(EI_CLASSIFIER_RAW_SAMPLE_COUNT * sizeof(float));
+    const auto hasPathValue = [&](int index) {
+        return index < argc && argv[index][0] != '\0' && argv[index][0] != '-';
+    };
+    for(int i = 1; i < argc; i++){
+        const string_view arg = argv[i];
+        const bool fileOption = arg == "-f" || arg == "--file";
+        const bool directoryOption = arg == "-d" || arg == "--dir";
+        const bool positionalPath = !arg.empty() && arg.front() != '-';
+        if(fileOption || directoryOption || positionalPath){
+            if(!positionalPath && !hasPathValue(i + 1)){
+                cerr << "Error: " << arg << " requires a " << (directoryOption ? "directory" : "file") << " path.\n";
+                return 1;
+            }
+            if(!target_path.empty()){
+                cerr << "Error: Specify only one WAV input path.\n";
+                return 1;
+            }
+            target_path = positionalPath ? argv[i] : argv[++i];
+            directoryRequested = directoryOption;
+        }else if(arg == "-p" || arg == "--port"){
+            if(!hasPathValue(i + 1)){
+                cerr << "Error: " << arg << " requires a serial port (e.g. /dev/ttyACM0 or COM5).\n";
+                return 1;
+            }
+            if(!port.empty()){
+                cerr << "Error: Specify only one serial port.\n";
+                return 1;
+            }
+            port = argv[++i];
+        }else if(arg == "--listen"){
+            listen = true;
+        }else if(arg == "--embedded"){
+            embeddedInference = true;
+        }else if(arg == "--verbose"){
+            verbose = true;
+        }else if(arg.empty()){
+            cerr << "Error: Empty argument.\n";
+            return 1;
+        }else{
+            cerr << "Error: Unknown argument '" << arg << "'.\n";
+            return 1;
+        }
     }
 
-    if (!LittleFS.begin(true)) {
-        Serial.println("Error: Failed to mount LittleFS!");
-        return;
+    if(embeddedInference && (!listen || port.empty())){
+        cerr << "Error: --embedded requires --listen and --port.\n";
+        return 1;
+    }
+    if(listen){
+        if(!target_path.empty()){
+            cerr << "Error: WAV paths are file-mode arguments.\n";
+            return 1;
+        }
+        return runListening(verbose, port, embeddedInference);
+    }
+    if(verbose){
+        cerr << "Error: --verbose requires --listen.\n";
+        return 1;
     }
 
-    classify_directory("/");
-}
-
-void loop() {
-    // Press 'r' in the Serial Monitor to re-run classification at any time
-    if (Serial.available() && Serial.read() == 'r') {
-        classify_directory("/");
+    if(target_path.empty()){
+        cerr << "Usage:\n"; 
+        cerr << " Single file: " << argv[0] << " -f <path_to_wav_file> [-p PORT]\n";
+        cerr << " Directory: " << argv[0] << " -d <path_to_directory> [-p PORT]\n";
+        cerr << " Live listening: " << argv[0] << " --listen [--verbose] [-p PORT]\n";
+        cerr << " Embedded listening: " << argv[0] << " --listen --embedded -p PORT [--verbose]\n";
+        cerr << "   --verbose shows predictions, command decisions, and cooldown diagnostics.\n";
+        cerr << "Example:\n"; 
+        cerr << " " << argv[0] << " -f testWavs/goSampleTrained.wav\n";
+        return 1;
     }
-    delay(100);
+
+    std::error_code pathError;
+    const auto targetStatus = fs::status(target_path, pathError);
+    if(pathError || !(directoryRequested ? fs::is_directory(targetStatus) : fs::is_regular_file(targetStatus))){
+        cerr << "Error: Could not use " << target_path << " as a WAV "
+             << (directoryRequested ? "directory" : "file") << ".";
+        if(pathError) cerr << " " << pathError.message();
+        cerr << '\n';
+        return 1;
+    }
+    HapticLink link;
+    if(!port.empty() && !link.open(port)){
+        return 1;
+    }
+    if (!directoryRequested) {
+        return classify_file(target_path, link, true) ? 0 : 1;
+    }
+
+    cout << "\nProcessing Directory: " << target_path << "\n";
+    // Directory testing treats each WAV independently and paces hardware sends between files.
+    link.setCooldownMs(0);
+    size_t processed = 0;
+    size_t failed = 0;
+    for (fs::directory_iterator entry(target_path, pathError), end; !pathError && entry != end;
+         entry.increment(pathError)) {
+        if (entry->path().extension() != ".wav") continue;
+        std::error_code entryError;
+        const bool regularFile = entry->is_regular_file(entryError);
+        if (entryError) {
+            cerr << "Error: Could not inspect " << entry->path() << ": " << entryError.message() << '\n';
+            ++failed;
+        } else if (regularFile) {
+            if (classify_file(entry->path().string(), link, false)) ++processed;
+            else ++failed;
+            if (link.isOpen()) this_thread::sleep_for(chrono::seconds(2));
+        }
+    }
+    if (pathError) cerr << "Error: Could not enumerate " << target_path << ": " << pathError.message() << '\n';
+    cout << "\nCompleted processing " << processed << " files.\n";
+    if (failed != 0) cerr << "Failed to process " << failed << " WAV file(s).\n";
+    return pathError || failed != 0 ? 1 : 0;
 }
