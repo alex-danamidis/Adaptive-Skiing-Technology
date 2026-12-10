@@ -1,32 +1,50 @@
-#include <iostream>
-#include <cassert>
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include "third_party/doctest/doctest.h"
+
 #include "haptic_link.h"
 
-int main() {
-    // test command mapping
-    assert(commandToByte(Command::LEFT) == '1');
-    assert(commandToByte(Command::RIGHT) == '2');
-    assert(commandToByte(Command::STOP) == '3');
-    assert(commandToByte(Command::GO) == '4');
+#include <iostream>
+#include <sstream>
 
-    // test sending commands without hardware
+TEST_CASE("Maps commands to serial bytes") {
+    CHECK(commandToByte(Command::LEFT) == '1');
+    CHECK(commandToByte(Command::RIGHT) == '2');
+    CHECK(commandToByte(Command::STOP) == '3');
+    CHECK(commandToByte(Command::GO) == '4');
+}
+
+TEST_CASE("Dry run accepts mapped commands and rejects invalid commands") {
+    using Result = HapticLink::SendResult;
     HapticLink link;
-    link.setCooldownMs(0); // no cooldown for testing
+    link.setCooldownMs(0);
 
-    assert(link.send(Command::LEFT));
-    assert(link.send(Command::RIGHT));
-    assert(link.send(Command::STOP));
-    assert(link.send(Command::GO));
-    assert(!link.send(Command::INVALID)); // shouldn't send invalid command
+    CHECK(link.send(Command::LEFT) == Result::Success);
+    CHECK(link.send(Command::RIGHT) == Result::Success);
+    CHECK(link.send(Command::STOP) == Result::Success);
+    CHECK(link.send(Command::GO) == Result::Success);
+    CHECK(link.send(Command::INVALID) == Result::Failed);
+}
 
-    // test cooldown
+TEST_CASE("Cooldown suppresses movement commands and lets STOP through") {
+    using Result = HapticLink::SendResult;
+    // A long cooldown tests STOP bypass without sleeping.
     HapticLink cooldownLink;
-    cooldownLink.setCooldownMs(60000); // 60 second cooldown
+    cooldownLink.setCooldownMs(60000);
 
-    assert(cooldownLink.send(Command::LEFT));
-    assert(!cooldownLink.send(Command::RIGHT)); // should fail because cooldown
-    assert(cooldownLink.send(Command::STOP)); 
+    REQUIRE(cooldownLink.send(Command::LEFT) == Result::Success);
+    CHECK(cooldownLink.send(Command::RIGHT) == Result::Suppressed);
+    CHECK(cooldownLink.send(Command::STOP) == Result::Success);
+}
 
-    std::cout << "All haptics tests passed!\n";
-    return 0;
+TEST_CASE("Serial connection failure reports the port and OS error") {
+    HapticLink link;
+    std::ostringstream errors;
+    auto* previous = std::cerr.rdbuf(errors.rdbuf());
+    const bool opened = link.open("");
+    std::cerr.rdbuf(previous);
+
+    CHECK_FALSE(opened);
+    CHECK_FALSE(link.isOpen());
+    CHECK(errors.str().find("serial port ''") != std::string::npos);
+    CHECK(errors.str().find("(OS error ") != std::string::npos);
 }
