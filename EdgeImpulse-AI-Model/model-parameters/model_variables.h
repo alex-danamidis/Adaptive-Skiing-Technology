@@ -47,11 +47,7 @@
 #include "edge-impulse-sdk/classifier/inferencing_engines/engines.h"
 #include "edge-impulse-sdk/classifier/postprocessing/ei_postprocessing_common.h"
 
-<<<<<<< HEAD
 const char* ei_classifier_inferencing_categories_1154907_1[] = { "go", "left", "right", "stop" };
-=======
-const char* ei_classifier_inferencing_categories_1154907_1[] = { "go", "left", "noise", "right", "stop", "unknown" };
->>>>>>> d81133e34ddd35788b4094103ab72c21f4167f42
 
 ei_dsp_named_axis_t ei_dsp_config_1154907_2_named_axes[] = {
     { .name = "Signal", .axis = 0 }
@@ -157,11 +153,7 @@ const ei_impulse_t impulse_1154907_1 = {
     .project_name = "andrewh72-project-1",
     .impulse_id = 1,
     .impulse_name = "Impulse #1",
-<<<<<<< HEAD
-    .deploy_version = 4,
-=======
-    .deploy_version = 2,
->>>>>>> d81133e34ddd35788b4094103ab72c21f4167f42
+    .deploy_version = 6,
 
     .nn_input_frame_size = 650,
     .raw_sample_count = 16000,
@@ -192,11 +184,7 @@ const ei_impulse_t impulse_1154907_1 = {
     .slices_per_model_window = 4,
 
     .has_anomaly = EI_ANOMALY_TYPE_UNKNOWN,
-<<<<<<< HEAD
     .label_count = 4,
-=======
-    .label_count = 6,
->>>>>>> d81133e34ddd35788b4094103ab72c21f4167f42
     .categories = ei_classifier_inferencing_categories_1154907_1,
     .results_type = EI_CLASSIFIER_TYPE_CLASSIFICATION,
     .freeform_outputs_size = freeform_outputs_1154907_1_size,

@@ -4,14 +4,16 @@ CXX ?= g++
 
 # Settings
 NAME = app
-BUILD_PATH = ./build
+BUILD_PATH ?= ./build
+MODEL_DIR := EdgeImpulse-AI-Model
+OUTPUT_PATH := $(BUILD_PATH)
+# Update the object namespace when replacing the Edge Impulse export.
+OBJECT_PATH := $(OUTPUT_PATH)/obj/ei-deploy-6
+BUILD_RULES := $(lastword $(MAKEFILE_LIST))
 
-# Location of main.cpp (must use C++ compiler for main)
-CXXSOURCES = main.cpp commands.cpp haptic_link.cpp
+HOST_SOURCES = $(addprefix src/,main.cpp commands.cpp haptic_link.cpp keyboard_input.cpp microphone.cpp audio_filter.cpp voice_recognition.cpp speaker_feedback.cpp audio_stream.cpp)
 
-# Search path for header files (current directory)
-CFLAGS += -I.
-CFLAGS += -IEdgeImpulse-AI-Model
+CFLAGS += -I. -Isrc -Itools -I$(MODEL_DIR)
 
 # C and C++ Compiler flags
 CFLAGS += -Wall						# Include all warnings
@@ -19,50 +21,46 @@ CFLAGS += -g						# Generate GDB debugger information
 CFLAGS += -Wno-strict-aliasing		# Disable warnings about strict aliasing
 CFLAGS += -Os						# Optimize for size
 CFLAGS += -DNDEBUG					# Disable assert() macro
-CFLAGS += -DEI_CLASSIFIER_ENABLE_DETECTION_POSTPROCESS_OP	# Add TFLite_Detection_PostProcess operation
 
 # C++ only compiler flags
 CXXFLAGS += -std=c++17				# Use C++17 standard
 
 # Linker flags
 LDFLAGS += -lm 						# Link to math.h
-LDFLAGS += -lstdc++					# Link to stdc++.h
 
 # Include C source code for required libraries
-CSOURCES += $(wildcard EdgeImpulse-AI-Model/edge-impulse-sdk/CMSIS/DSP/Source/TransformFunctions/*.c) \
-			$(wildcard EdgeImpulse-AI-Model/edge-impulse-sdk/CMSIS/DSP/Source/CommonTables/*.c) \
-			$(wildcard EdgeImpulse-AI-Model/edge-impulse-sdk/CMSIS/DSP/Source/BasicMathFunctions/*.c) \
-			$(wildcard EdgeImpulse-AI-Model/edge-impulse-sdk/CMSIS/DSP/Source/ComplexMathFunctions/*.c) \
-			$(wildcard EdgeImpulse-AI-Model/edge-impulse-sdk/CMSIS/DSP/Source/FastMathFunctions/*.c) \
-			$(wildcard EdgeImpulse-AI-Model/edge-impulse-sdk/CMSIS/DSP/Source/SupportFunctions/*.c) \
-			$(wildcard EdgeImpulse-AI-Model/edge-impulse-sdk/CMSIS/DSP/Source/MatrixFunctions/*.c) \
-			$(wildcard EdgeImpulse-AI-Model/edge-impulse-sdk/CMSIS/DSP/Source/StatisticsFunctions/*.c)
+CSOURCES += $(wildcard $(MODEL_DIR)/edge-impulse-sdk/CMSIS/DSP/Source/TransformFunctions/*.c) \
+			$(wildcard $(MODEL_DIR)/edge-impulse-sdk/CMSIS/DSP/Source/CommonTables/*.c) \
+			$(wildcard $(MODEL_DIR)/edge-impulse-sdk/CMSIS/DSP/Source/BasicMathFunctions/*.c) \
+			$(wildcard $(MODEL_DIR)/edge-impulse-sdk/CMSIS/DSP/Source/ComplexMathFunctions/*.c) \
+			$(wildcard $(MODEL_DIR)/edge-impulse-sdk/CMSIS/DSP/Source/FastMathFunctions/*.c) \
+			$(wildcard $(MODEL_DIR)/edge-impulse-sdk/CMSIS/DSP/Source/SupportFunctions/*.c) \
+			$(wildcard $(MODEL_DIR)/edge-impulse-sdk/CMSIS/DSP/Source/MatrixFunctions/*.c) \
+			$(wildcard $(MODEL_DIR)/edge-impulse-sdk/CMSIS/DSP/Source/StatisticsFunctions/*.c)
 
 # Include C++ source code for required libraries
-CXXSOURCES += 	$(wildcard EdgeImpulse-AI-Model/tflite-model/*.cpp) \
-				$(wildcard EdgeImpulse-AI-Model/edge-impulse-sdk/dsp/kissfft/*.cpp) \
-				$(wildcard EdgeImpulse-AI-Model/edge-impulse-sdk/dsp/dct/*.cpp) \
-				$(wildcard EdgeImpulse-AI-Model/edge-impulse-sdk/dsp/memory.cpp) \
-				$(wildcard EdgeImpulse-AI-Model/edge-impulse-sdk/porting/posix/*.c*) \
-				$(wildcard EdgeImpulse-AI-Model/edge-impulse-sdk/porting/mingw32/*.c*)
-CCSOURCES +=
+CXXSOURCES += 	$(wildcard $(MODEL_DIR)/tflite-model/*.cpp) \
+				$(wildcard $(MODEL_DIR)/edge-impulse-sdk/dsp/kissfft/*.cpp) \
+				$(wildcard $(MODEL_DIR)/edge-impulse-sdk/dsp/dct/*.cpp) \
+				$(wildcard $(MODEL_DIR)/edge-impulse-sdk/dsp/memory.cpp) \
+				$(wildcard $(MODEL_DIR)/edge-impulse-sdk/porting/posix/*.c*) \
+				$(wildcard $(MODEL_DIR)/edge-impulse-sdk/porting/mingw32/*.c*)
 
 # Use LiteRT (previously Tensorflow Lite) for Microcontrollers (TFLM)
-CFLAGS += -DTF_LITE_DISABLE_X86_NEON=1
-CSOURCES +=	EdgeImpulse-AI-Model/edge-impulse-sdk/tensorflow/lite/c/common.c
-CCSOURCES +=	$(wildcard EdgeImpulse-AI-Model/edge-impulse-sdk/tensorflow/lite/kernels/*.cc) \
-				$(wildcard EdgeImpulse-AI-Model/edge-impulse-sdk/tensorflow/lite/kernels/internal/*.cc) \
-				$(wildcard EdgeImpulse-AI-Model/edge-impulse-sdk/tensorflow/lite/micro/kernels/*.cc) \
-				$(wildcard EdgeImpulse-AI-Model/edge-impulse-sdk/tensorflow/lite/micro/*.cc) \
-				$(wildcard EdgeImpulse-AI-Model/edge-impulse-sdk/tensorflow/lite/micro/memory_planner/*.cc) \
-				$(wildcard EdgeImpulse-AI-Model/edge-impulse-sdk/tensorflow/lite/core/api/*.cc)
+CSOURCES +=	$(MODEL_DIR)/edge-impulse-sdk/tensorflow/lite/c/common.c
+CCSOURCES +=	$(wildcard $(MODEL_DIR)/edge-impulse-sdk/tensorflow/lite/kernels/*.cc) \
+				$(wildcard $(MODEL_DIR)/edge-impulse-sdk/tensorflow/lite/kernels/internal/*.cc) \
+				$(wildcard $(MODEL_DIR)/edge-impulse-sdk/tensorflow/lite/micro/kernels/*.cc) \
+				$(wildcard $(MODEL_DIR)/edge-impulse-sdk/tensorflow/lite/micro/*.cc) \
+				$(wildcard $(MODEL_DIR)/edge-impulse-sdk/tensorflow/lite/micro/memory_planner/*.cc) \
+				$(wildcard $(MODEL_DIR)/edge-impulse-sdk/tensorflow/lite/core/api/*.cc)
 
 # Include CMSIS-NN if compiling for an Arm target that supports it
 ifeq (${CMSIS_NN}, 1)
 
 	# Include CMSIS-NN and CMSIS-DSP header files
-	CFLAGS += -IEdgeImpulse-AI-Model/edge-impulse-sdk/CMSIS/NN/Include/
-	CFLAGS += -IEdgeImpulse-AI-Model/edge-impulse-sdk/CMSIS/DSP/PrivateInclude/
+	CFLAGS += -I$(MODEL_DIR)/edge-impulse-sdk/CMSIS/NN/Include/
+	CFLAGS += -I$(MODEL_DIR)/edge-impulse-sdk/CMSIS/DSP/PrivateInclude/
 
 	# C and C++ compiler flags for CMSIS-NN and CMSIS-DSP
 	CFLAGS += -Wno-unknown-attributes 					# Disable warnings about unknown attributes
@@ -71,71 +69,133 @@ ifeq (${CMSIS_NN}, 1)
 	CFLAGS += -D__GNUC_PYTHON__=1						# Enable CMSIS-DSP intrisics (non-C features)
 
 	# Include C source code for required CMSIS libraries
-	CSOURCES += $(wildcard EdgeImpulse-AI-Model/edge-impulse-sdk/CMSIS/NN/Source/ActivationFunctions/*.c) \
-				$(wildcard EdgeImpulse-AI-Model/edge-impulse-sdk/CMSIS/NN/Source/BasicMathFunctions/*.c) \
-				$(wildcard EdgeImpulse-AI-Model/edge-impulse-sdk/CMSIS/NN/Source/ConcatenationFunctions/*.c) \
-				$(wildcard EdgeImpulse-AI-Model/edge-impulse-sdk/CMSIS/NN/Source/ConvolutionFunctions/*.c) \
-				$(wildcard EdgeImpulse-AI-Model/edge-impulse-sdk/CMSIS/NN/Source/FullyConnectedFunctions/*.c) \
-				$(wildcard EdgeImpulse-AI-Model/edge-impulse-sdk/CMSIS/NN/Source/NNSupportFunctions/*.c) \
-				$(wildcard EdgeImpulse-AI-Model/edge-impulse-sdk/CMSIS/NN/Source/PoolingFunctions/*.c) \
-				$(wildcard EdgeImpulse-AI-Model/edge-impulse-sdk/CMSIS/NN/Source/ReshapeFunctions/*.c) \
-				$(wildcard EdgeImpulse-AI-Model/edge-impulse-sdk/CMSIS/NN/Source/SoftmaxFunctions/*.c) \
-				$(wildcard EdgeImpulse-AI-Model/edge-impulse-sdk/CMSIS/NN/Source/SVDFunctions/*.c)
+	CSOURCES += $(wildcard $(MODEL_DIR)/edge-impulse-sdk/CMSIS/NN/Source/ActivationFunctions/*.c) \
+				$(wildcard $(MODEL_DIR)/edge-impulse-sdk/CMSIS/NN/Source/BasicMathFunctions/*.c) \
+				$(wildcard $(MODEL_DIR)/edge-impulse-sdk/CMSIS/NN/Source/ConcatenationFunctions/*.c) \
+				$(wildcard $(MODEL_DIR)/edge-impulse-sdk/CMSIS/NN/Source/ConvolutionFunctions/*.c) \
+				$(wildcard $(MODEL_DIR)/edge-impulse-sdk/CMSIS/NN/Source/FullyConnectedFunctions/*.c) \
+				$(wildcard $(MODEL_DIR)/edge-impulse-sdk/CMSIS/NN/Source/NNSupportFunctions/*.c) \
+				$(wildcard $(MODEL_DIR)/edge-impulse-sdk/CMSIS/NN/Source/PoolingFunctions/*.c) \
+				$(wildcard $(MODEL_DIR)/edge-impulse-sdk/CMSIS/NN/Source/ReshapeFunctions/*.c) \
+				$(wildcard $(MODEL_DIR)/edge-impulse-sdk/CMSIS/NN/Source/SoftmaxFunctions/*.c) \
+				$(wildcard $(MODEL_DIR)/edge-impulse-sdk/CMSIS/NN/Source/SVDFunctions/*.c)
 endif
 
-# Generate names for the output object files (*.o)
-COBJECTS := $(patsubst %.c,%.o,$(CSOURCES))
-CXXOBJECTS := $(patsubst %.cpp,%.o,$(CXXSOURCES))
-CCOBJECTS := $(patsubst %.cc,%.o,$(CCSOURCES))
+# Mirror source paths under OBJECT_PATH and retain the source extension.
+objects = $(addprefix $(OBJECT_PATH)/,$(addsuffix .o,$(1)))
 
-# Default rule
-.PHONY: all
+MODEL_OBJECTS := $(call objects,$(CSOURCES) $(CXXSOURCES) $(CCSOURCES))
+HOST_OBJECTS := $(call objects,$(HOST_SOURCES))
+REPLAY_OBJECTS := $(call objects,tools/replay_audio.cpp src/voice_recognition.cpp src/microphone.cpp)
+TEST_SOURCES := tests/test_voice_recognition.cpp tests/test_microphone_stream.cpp tests/test_commands.cpp tests/test_haptics.cpp tests/test_audio_filter.cpp
+TEST_OBJECTS := $(call objects,$(TEST_SOURCES))
+
+OBJECTS := $(sort $(MODEL_OBJECTS) $(HOST_OBJECTS) $(REPLAY_OBJECTS) $(TEST_OBJECTS))
+DEPENDENCIES := $(OBJECTS:.o=.d)
+DIRECTORIES := $(sort $(OUTPUT_PATH) $(patsubst %/,%,$(dir $(OBJECTS))))
+
+ifeq ($(OS), Windows_NT)
+EXE_EXT := .exe
+else ifeq ($(shell uname -s), Linux)
+AUDIO_THREAD_FLAGS := -pthread
+AUDIO_LIBS := -ldl -lm
+endif
+
+APP := $(OUTPUT_PATH)/$(NAME)$(EXE_EXT)
+REPLAY := $(OUTPUT_PATH)/replay_audio$(EXE_EXT)
+AUDIO_TEST := $(OUTPUT_PATH)/test_voice_recognition$(EXE_EXT)
+MICROPHONE_TEST := $(OUTPUT_PATH)/test_microphone_stream$(EXE_EXT)
+COMMANDS_TEST := $(OUTPUT_PATH)/test_commands$(EXE_EXT)
+HAPTICS_TEST := $(OUTPUT_PATH)/test_haptics$(EXE_EXT)
+AUDIO_FILTER_TEST := $(OUTPUT_PATH)/test_audio_filter$(EXE_EXT)
+TEST_EXECUTABLES := $(AUDIO_TEST) $(MICROPHONE_TEST) $(COMMANDS_TEST) $(HAPTICS_TEST) $(AUDIO_FILTER_TEST)
+EXECUTABLES := $(APP) $(REPLAY) $(TEST_EXECUTABLES)
+MODEL_EXECUTABLES := $(APP) $(REPLAY) $(AUDIO_TEST) $(MICROPHONE_TEST)
+
+.DEFAULT_GOAL := all
+HOST_TEST_TARGETS := test_voice_recognition test_microphone_stream test_commands test_haptics test_audio_filter
+.PHONY: all app replay_audio test $(HOST_TEST_TARGETS) clean
+
 all: app
+app: $(APP)
+replay_audio: $(REPLAY)
 
-# Compile library source code into object files
-$(COBJECTS) : %.o : %.c
-$(CXXOBJECTS) : %.o : %.cpp
-$(CCOBJECTS) : %.o : %.cc
-%.o: %.c
-	$(CC) $(CFLAGS) -c $^ -o $@
-%.o: %.cc
-	$(CXX) $(CFLAGS) $(CXXFLAGS) -c $^ -o $@
-%.o: %.cpp
-	$(CXX) $(CFLAGS) $(CXXFLAGS) -c $^ -o $@
+test: $(TEST_EXECUTABLES)
+	$(MAKE) -k $(HOST_TEST_TARGETS)
 
-# Build target (must use C++ compiler)
-.PHONY: app
-app: $(COBJECTS) $(CXXOBJECTS) $(CCOBJECTS)
-ifeq ($(OS), Windows_NT) # if on windows, use a response file to avoid command line length limit
-	if not exist build mkdir build
-	$(file >link_objects.rsp,$(COBJECTS) $(CXXOBJECTS) $(CCOBJECTS))
-	$(CXX) @link_objects.rsp -o $(BUILD_PATH)/$(NAME) $(LDFLAGS)
+test_voice_recognition: $(AUDIO_TEST)
+	$(AUDIO_TEST)
+
+test_microphone_stream: $(MICROPHONE_TEST)
+	$(MICROPHONE_TEST)
+
+test_commands: $(COMMANDS_TEST)
+	$(COMMANDS_TEST)
+
+test_haptics: $(HAPTICS_TEST)
+	$(HAPTICS_TEST)
+
+test_audio_filter: $(AUDIO_FILTER_TEST)
+	$(AUDIO_FILTER_TEST)
+
+# Order-only prerequisites let parallel builds share directories without forcing rebuilds.
+.SECONDEXPANSION:
+$(DIRECTORIES):
+ifeq ($(OS), Windows_NT)
+	@if not exist "$(subst /,\,$@)\." (mkdir "$(subst /,\,$@)" 2>nul & if not exist "$(subst /,\,$@)\." exit /b 1 & exit /b 0)
 else
-	mkdir -p $(BUILD_PATH)
-	$(CXX) $(COBJECTS) $(CXXOBJECTS) $(CCOBJECTS) -o $(BUILD_PATH)/$(NAME) $(LDFLAGS)
+	@mkdir -p "$@"
 endif
 
-# Run command unit tests
-.PHONY: test_commands
-test_commands:
-	$(CXX) $(CFLAGS) $(CXXFLAGS) -UNDEBUG tests/test_commands.cpp commands.cpp -o $(BUILD_PATH)/test_commands.exe
-	$(BUILD_PATH)/test_commands.exe
+DEPFLAGS = -MMD -MP -MF "$(@:.o=.d)"
+CXX_COMPILE_FLAGS = $(CFLAGS) $(CXXFLAGS)
 
-# Run haptic link unit tests
-.PHONY: test_haptics
-test_haptics:
-	$(CXX) $(CFLAGS) $(CXXFLAGS) -UNDEBUG tests/test_haptics.cpp haptic_link.cpp -o $(BUILD_PATH)/test_haptics.exe
-	$(BUILD_PATH)/test_haptics.exe
+$(call objects,src/microphone.cpp): private CXX_COMPILE_FLAGS = $(filter-out -DNDEBUG,$(CFLAGS)) $(CXXFLAGS) $(AUDIO_THREAD_FLAGS)
+$(call objects,tests/test_microphone_stream.cpp): private CXX_COMPILE_FLAGS += $(AUDIO_THREAD_FLAGS)
 
-# Remove compiled object files
-.PHONY: clean
+$(OBJECT_PATH)/%.c.o: %.c $(BUILD_RULES) | $$(@D)
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c "$<" -o "$@"
+
+$(OBJECT_PATH)/%.cc.o: %.cc $(BUILD_RULES) | $$(@D)
+	$(CXX) $(CXX_COMPILE_FLAGS) $(DEPFLAGS) -c "$<" -o "$@"
+
+$(OBJECT_PATH)/%.cpp.o: %.cpp $(BUILD_RULES) | $$(@D)
+	$(CXX) $(CXX_COMPILE_FLAGS) $(DEPFLAGS) -c "$<" -o "$@"
+
+$(APP): $(HOST_OBJECTS) $(MODEL_OBJECTS)
+$(REPLAY): $(REPLAY_OBJECTS) $(MODEL_OBJECTS)
+$(AUDIO_TEST): $(call objects,tests/test_voice_recognition.cpp) $(MODEL_OBJECTS)
+# This test includes the app and microphone implementation and supplies device and speaker stubs.
+$(MICROPHONE_TEST): $(call objects,tests/test_microphone_stream.cpp src/audio_filter.cpp src/voice_recognition.cpp src/keyboard_input.cpp src/commands.cpp src/haptic_link.cpp src/audio_stream.cpp) $(MODEL_OBJECTS)
+$(COMMANDS_TEST): $(call objects,tests/test_commands.cpp) $(call objects,src/commands.cpp)
+$(HAPTICS_TEST): $(call objects,tests/test_haptics.cpp) $(call objects,src/haptic_link.cpp)
+$(AUDIO_FILTER_TEST): $(call objects,tests/test_audio_filter.cpp src/audio_filter.cpp)
+
+$(APP) $(REPLAY) $(MICROPHONE_TEST): private AUDIO_LINK_FLAGS = $(AUDIO_THREAD_FLAGS) $(AUDIO_LIBS)
+$(EXECUTABLES): $(BUILD_RULES) | $(OUTPUT_PATH)
+
+$(MODEL_EXECUTABLES):
+ifeq ($(OS), Windows_NT)
+	$(file >$@.rsp,$(filter %.o,$^))
+	$(CXX) @"$@.rsp" -o "$@" $(LDFLAGS) $(AUDIO_LINK_FLAGS)
+RESPONSE_FILES := $(addsuffix .rsp,$(MODEL_EXECUTABLES))
+else
+	$(CXX) $(filter %.o,$^) -o "$@" $(LDFLAGS) $(AUDIO_LINK_FLAGS)
+endif
+
+$(COMMANDS_TEST) $(HAPTICS_TEST) $(AUDIO_FILTER_TEST):
+	$(CXX) $(CFLAGS) $(CXXFLAGS) $(filter %.o,$^) -o "$@"
+
+# Remove only known outputs. A manifest keeps the Windows command below cmd.exe's length limit.
 clean:
 ifeq ($(OS), Windows_NT)
-	del /Q $(subst /,\,$(patsubst %.c,%.o,$(CSOURCES))) >nul 2>&1 || exit 0
-	del /Q $(subst /,\,$(patsubst %.cpp,%.o,$(CXXSOURCES))) >nul 2>&1 || exit 0
-	del /Q $(subst /,\,$(patsubst %.cc,%.o,$(CCSOURCES))) >nul 2>&1 || exit 0
+	$(if $(wildcard $(OUTPUT_PATH)/.),$(file >$(OUTPUT_PATH)/clean_outputs.rsp)$(foreach output,$(OBJECTS) $(DEPENDENCIES) $(EXECUTABLES) $(RESPONSE_FILES),$(file >>$(OUTPUT_PATH)/clean_outputs.rsp,$(subst /,\,$(output)))))
+	@if exist "$(subst /,\,$(OUTPUT_PATH)/clean_outputs.rsp)" for /F "usebackq delims=" %%F in ("$(subst /,\,$(OUTPUT_PATH)/clean_outputs.rsp)") do @if exist "%%F" (del /Q "%%F" & if exist "%%F" exit /b 1)
+	@if exist "$(subst /,\,$(OUTPUT_PATH)/clean_outputs.rsp)" del /Q "$(subst /,\,$(OUTPUT_PATH)/clean_outputs.rsp)"
 else
-	rm -f $(COBJECTS)
-	rm -f $(CCOBJECTS)
-	rm -f $(CXXOBJECTS)
+	rm -f $(OBJECTS)
+	rm -f $(DEPENDENCIES)
+	rm -f $(EXECUTABLES)
 endif
+
+-include $(DEPENDENCIES)
