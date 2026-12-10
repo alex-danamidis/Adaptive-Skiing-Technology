@@ -15,13 +15,13 @@ constexpr std::uint8_t kDelimiter = 0xc0;
 constexpr std::uint8_t kEscape = 0xdb;
 
 enum class Type : std::uint8_t {
-    Hello = 1, Begin, End, Slice, Permit,
-    Ready, Warmup, Rejected, Duplicate, Cooldown, Candidate, Dispatched, Error
+    Hello = 1, Begin, End, Slice,
+    Ready, Warmup, Rejected, Duplicate, Cooldown, Dispatched, Error
 };
 
 constexpr std::size_t payloadBytes(Type type) {
     if (type == Type::Slice) return kSliceBytes;
-    return type == Type::Candidate || type == Type::Dispatched ? 1 : 0;
+    return type == Type::Dispatched ? 1 : 0;
 }
 
 constexpr std::size_t encodedCapacity(std::size_t payload) {

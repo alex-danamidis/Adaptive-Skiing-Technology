@@ -30,26 +30,21 @@ Packet p = {MAGIC, (uint8_t)(c - '0'), seq};
 return esp_now_send(target, (uint8_t *)&p, sizeof(p)) == ESP_OK;
 }
 
-#ifdef AST_EMBEDDED_INFERENCE
-unsigned wristRepeatDelayMs() {
-return USE_BROADCAST ? kBroadcastRepeatMs : 0;
-}
-
-bool sendWristCommand(char c, bool repeat) {
-if (!repeat) ++seqNum;
-return sendWristPacket(c, seqNum);
-}
-#else
 bool sendWristCommand(char c) {
-const bool accepted = sendWristPacket(c, ++seqNum);
+const auto sequence = ++seqNum;
+bool accepted = sendWristPacket(c, sequence);
 #if USE_BROADCAST
 // Broadcast has no ACK/retry, so send twice; the wrist drops the duplicate by seq.
 delay(kBroadcastRepeatMs);
-sendWristPacket(c, seqNum);
+#ifdef AST_EMBEDDED_INFERENCE
+const bool repeatAccepted = sendWristPacket(c, sequence);
+accepted = accepted || repeatAccepted;
+#else
+sendWristPacket(c, sequence);
+#endif
 #endif
 return accepted;
 }
-#endif
 
 void setup() {
 #ifdef AST_EMBEDDED_INFERENCE

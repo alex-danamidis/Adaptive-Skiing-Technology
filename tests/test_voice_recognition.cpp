@@ -93,23 +93,18 @@ TEST_CASE("An SDK failure ends the session and allows a fresh start") {
     CHECK(classifySlice(quiet.data(), model.sliceSamples).status == AudioInferenceStatus::WarmingUp);
 }
 
-TEST_CASE("Unexpected scores during and after warm-up end the session") {
+TEST_CASE("The successful slice count determines warm-up even when scores vary") {
     const EndInference cleanup;
     const auto& model = audioModelInfo();
-    std::array<std::int16_t, EI_CLASSIFIER_RAW_SAMPLE_COUNT> quiet{};
-    ei_impulse_result_t unexpected{};
+    ei_impulse_result_t sdkResult{};
     for (std::size_t i = 0; i < model.labels.size(); ++i) {
-        unexpected.classification[i].label = model.labels[i];
+        sdkResult.classification[i].label = model.labels[i];
     }
-    unexpected.classification[0].value = 1.0f;
-    REQUIRE(beginContinuousSession());
-    CHECK(completeSlice(EI_IMPULSE_OK, unexpected).error == AudioInferenceError::InvalidScores);
-    CHECK(classifySlice(quiet.data(), model.sliceSamples).error == AudioInferenceError::InvalidSession);
-    unexpected.classification[0].value = 0.0f;
+    sdkResult.classification[0].value = 1.0f;
     REQUIRE(beginContinuousSession());
     for (std::size_t i = 1; i < model.slicesPerWindow; ++i) {
-        CHECK(completeSlice(EI_IMPULSE_OK, unexpected).status == AudioInferenceStatus::WarmingUp);
+        CHECK(completeSlice(EI_IMPULSE_OK, sdkResult).status == AudioInferenceStatus::WarmingUp);
     }
-    CHECK(completeSlice(EI_IMPULSE_OK, unexpected).error == AudioInferenceError::InvalidScores);
-    CHECK(classifySlice(quiet.data(), model.sliceSamples).error == AudioInferenceError::InvalidSession);
+    sdkResult.classification[0].value = 0.0f;
+    CHECK(completeSlice(EI_IMPULSE_OK, sdkResult).status == AudioInferenceStatus::Prediction);
 }

@@ -41,7 +41,10 @@ AudioInferenceResult collectScores(const ei_impulse_result_t& sdk, bool warmingU
     AudioInferenceResult result;
     result.dspMicros = sdk.timing.dsp_us;
     result.inferenceMicros = sdk.timing.classification_us;
-    bool hasScores = false;
+    if (warmingUp) {
+        result.status = AudioInferenceStatus::WarmingUp;
+        return result;
+    }
     for (std::size_t i = 0; i < result.scores.size(); ++i) {
         const auto& classification = sdk.classification[i];
         if (classification.label == nullptr || !std::isfinite(classification.value) ||
@@ -49,13 +52,8 @@ AudioInferenceResult collectScores(const ei_impulse_result_t& sdk, bool warmingU
             return failure(AudioInferenceError::InvalidScores);
         }
         result.scores[i] = classification.value;
-        hasScores |= classification.value > 0.0f;
     }
-    // This export reports all-zero scores only while filling the first window.
-    if (hasScores == warmingUp) {
-        return failure(AudioInferenceError::InvalidScores);
-    }
-    result.status = warmingUp ? AudioInferenceStatus::WarmingUp : AudioInferenceStatus::Prediction;
+    result.status = AudioInferenceStatus::Prediction;
     return result;
 }
 

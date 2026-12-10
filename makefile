@@ -114,7 +114,7 @@ MODEL_EXECUTABLES := $(APP) $(REPLAY) $(AUDIO_TEST) $(MICROPHONE_TEST)
 
 .DEFAULT_GOAL := all
 HOST_TEST_TARGETS := test_voice_recognition test_microphone_stream test_commands test_haptics test_audio_filter
-.PHONY: all app replay_audio test $(HOST_TEST_TARGETS) test_audio_inference clean
+.PHONY: all app replay_audio test $(HOST_TEST_TARGETS) clean
 
 all: app
 app: $(APP)
@@ -125,8 +125,6 @@ test: $(TEST_EXECUTABLES)
 
 test_voice_recognition: $(AUDIO_TEST)
 	$(AUDIO_TEST)
-
-test_audio_inference: test_voice_recognition
 
 test_microphone_stream: $(MICROPHONE_TEST)
 	$(MICROPHONE_TEST)

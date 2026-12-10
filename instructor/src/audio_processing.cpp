@@ -5,8 +5,7 @@
 #include "commands.h"
 #include "usb_protocol.h"
 
-unsigned wristRepeatDelayMs();
-bool sendWristCommand(char command, bool repeat);
+bool sendWristCommand(char command);
 
 namespace {
 using namespace embedded;
@@ -23,45 +22,31 @@ unsigned long sliceReceived = 0;
 unsigned long lastDispatch = 0;
 bool dispatchedBefore = false;
 bool greeted = false;
-bool permitted = false;
-bool repeatPending = false;
-bool firstAccepted = false;
-unsigned long firstAttemptAt = 0;
 Command previous = Command::INVALID;
-Command pending = Command::INVALID;
 
-bool sendReply(Type type, std::uint32_t id, std::uint16_t seq, std::uint8_t command = 0) {
+bool sendReply(Type type, std::uint8_t command) {
     std::uint8_t bytes[encodedCapacity(1)];
-    const auto count = encode(type, id, seq, &command, bytes);
+    const auto count = encode(type, reader.session(), reader.sequence(), &command, bytes);
     return Serial.write(bytes, count) == count;
 }
 
-bool endSession() {
-    const auto id = session;
-    const bool committed = repeatPending && firstAccepted;
-    const char command = commandToByte(pending);
+void endSession() {
     endContinuousSession();
     session = 0;
-    pending = Command::INVALID;
-    permitted = false;
-    repeatPending = false;
-    // Cancellation can suppress the repeat even if the first packet was already accepted.
-    if (committed && Serial.isPlugged()) sendReply(Type::Dispatched, id, sequence, command);
-    return committed;
 }
 
 bool active(unsigned long now) {
     return session != 0 && Serial.isPlugged() && now - started < kSessionMs &&
-        now - sliceReceived < 2000 &&
-        (pending == Command::INVALID || now - sliceReceived < kSliceMs);
+        now - sliceReceived < 2000;
 }
 
 void reply(Type type, std::uint8_t command = 0) {
-    if (!sendReply(type, reader.session(), reader.sequence(), command)) endSession();
+    if (!sendReply(type, command)) endSession();
 }
 
 void failSession() {
-    if (!endSession()) reply(Type::Error);
+    endSession();
+    sendReply(Type::Error, 0);
 }
 
 void processSlice() {
@@ -73,7 +58,8 @@ void processSlice() {
     }
     filter.process(samples.data(), samples.size());
     const auto result = classifySlice(samples.data(), samples.size());
-    if (!active(millis()) || millis() - sliceReceived >= kSliceMs ||
+    const auto now = millis();
+    if (!active(now) || now - sliceReceived >= kSliceMs ||
         result.status == AudioInferenceStatus::Error) {
         failSession();
     } else if (result.status == AudioInferenceStatus::WarmingUp) {
@@ -84,11 +70,17 @@ void processSlice() {
         const bool fresh = isNewCommand(command, previous);
         if (command == Command::INVALID) reply(Type::Rejected);
         else if (!fresh) reply(Type::Duplicate);
-        else if (dispatchedBefore && waitsForCooldown(command) && millis() - lastDispatch < kCommandCooldownMs) {
+        else if (dispatchedBefore && waitsForCooldown(command) && now - lastDispatch < kCommandCooldownMs) {
             reply(Type::Cooldown);
         } else {
-            pending = command;
-            reply(Type::Candidate, commandToByte(command));
+            const char byte = commandToByte(command);
+            if (sendWristCommand(byte)) {
+                lastDispatch = millis();
+                dispatchedBefore = true;
+                reply(Type::Dispatched, byte);
+            } else {
+                failSession();
+            }
         }
     }
 }
@@ -119,49 +111,13 @@ void handleFrame() {
     if (type == Type::End) {
         endSession();
         reply(Type::Ready);
-    } else if (type == Type::Slice && active(millis()) && pending == Command::INVALID &&
-               reader.sequence() == sequence + 1) {
+    } else if (type == Type::Slice && active(millis()) && reader.sequence() == sequence + 1) {
         processSlice();
-    } else if (type == Type::Permit && active(millis()) && reader.sequence() == sequence &&
-               pending != Command::INVALID && !permitted) {
-        permitted = true;
     } else {
         failSession();
     }
 }
 
-void dispatchPending() {
-    // Each pass drains USB input before submitting either radio attempt.
-    const auto dispatchTime = millis();
-    if (!active(dispatchTime)) {
-        endSession();
-        return;
-    }
-    const auto repeatDelay = wristRepeatDelayMs();
-    if (repeatPending && dispatchTime - firstAttemptAt < repeatDelay) return;
-
-    const char command = commandToByte(pending);
-    const bool acceptedEarlier = repeatPending && firstAccepted;
-    const bool accepted = sendWristCommand(command, repeatPending);
-    if (accepted && !acceptedEarlier) {
-        lastDispatch = dispatchTime;
-        dispatchedBefore = true;
-    }
-    if (!repeatPending && repeatDelay != 0) {
-        firstAccepted = accepted;
-        firstAttemptAt = millis();
-        repeatPending = true;
-        return;
-    }
-
-    pending = Command::INVALID;
-    permitted = false;
-    repeatPending = false;
-    const bool dispatched = acceptedEarlier || accepted;
-    if (!sendReply(dispatched ? Type::Dispatched : Type::Error, session, sequence, command) || !dispatched) {
-        endSession();
-    }
-}
 } // namespace
 
 bool beginEmbeddedUsb() {
@@ -204,6 +160,5 @@ void pollEmbeddedUsb() {
             else if (status == Read::Invalid) endSession();
         }
     }
-    if (permitted) dispatchPending();
     delay(1);
 }
