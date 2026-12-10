@@ -58,7 +58,7 @@ Speech starts asynchronously after local dispatch succeeds. Dry run uses the sam
 
 ### USB and embedded sessions
 
-Desktop mode sends a single ASCII command byte. Embedded mode uses native USB CDC because raw PCM alone needs 32,000 bytes/s, beyond the capacity of a 115200-baud UART. A frame contains a message type, a session ID, a slice sequence, an optional payload, and a CRC-16. Delimiters and byte escaping let the reader recover at the next frame after an interrupted write. The CRC detects accidental corruption, the session ID separates listening sessions, and the sequence matches a result to its slice.
+Desktop mode sends a single ASCII command byte. The embedded instructor uses Arduino USB-OTG (TinyUSB CDC) over native USB because raw PCM alone needs 32,000 bytes/s, beyond the capacity of a 115200-baud UART. Flash this target through the instructor’s USB-to-UART connector. TinyUSB requires the host to assert DTR, which the Windows app enables when opening an embedded stream. A frame contains a message type, a session ID, a slice sequence, an optional payload, and a CRC-16. Delimiters and byte escaping let the reader recover at the next frame after an interrupted write. The CRC detects accidental corruption, the session ID separates listening sessions, and the sequence matches a result to its slice.
 
 ```mermaid
 sequenceDiagram
@@ -136,11 +136,11 @@ The host suites use Doctest. Capture and session tests use a simulated audio dev
 | `test_haptics` | Command bytes, dry-run behavior, cooldown, STOP bypass, and serial open errors |
 | `test_audio_filter` | Speech-band response, noise attenuation, filter state, and buffer handling |
 
-`test_microphone_stream --live` uses a physical microphone. Bench testing exercised embedded USB communication on Windows and with a native macOS build, including live microphone capture. Coverage of wrist reception, audible feedback, and reconnect behavior still needs confirmation. The automated suites leave physical checks and operating latency to bench testing.
+`test_microphone_stream --live` uses a physical microphone. A native macOS build exercised live capture and embedded communication using HWCDC. TinyUSB bench verification covers Windows. Wrist reception, audible feedback, and reconnect behavior still need confirmation.
 
 ## Current limitations and future development
 
-Embedded listening can stop when a USB reply fails to reach the host within 250 ms. The timeout persisted with the original Arduino core, the experimental SOF correction, and Arduino 3.3.9. It also occurred across Windows and macOS, both ESP32-S3 boards, and different cables and USB ports. One trace captured timely inference and a full instructor write count with zero reply bytes read by the host. The exact cause remains unconfirmed. Continuous USB audio streaming is temporary pending direct microphone capture on the instructor.
+Windows TinyUSB bench testing covered silent and spoken-command sessions across application launches. Eight recorded 30-second sessions completed 952 audio transactions with zero timeouts and a maximum duration of 171 ms against the 250 ms deadline. The cause of the earlier HWCDC reply loss remains unconfirmed. Continuous USB audio streaming is temporary pending direct microphone capture on the instructor.
 
 Speech recognition can miss or misclassify commands. RIGHT recognition was less reliable during Windows bench testing. Representative speech and noise trials, radio range and packet-loss measurements, and command-to-vibration latency are still needed. The default broadcast is unencrypted, the wrist keeps only one pending command, and speech playback completion is untracked. A dispatch or spoken phrase already in progress can finish after cancellation.
 

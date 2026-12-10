@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <tusb.h>
 
 #include "audio_filter.h"
 #include "voice_recognition.h"
@@ -36,7 +37,7 @@ void endSession() {
 }
 
 bool active(unsigned long now) {
-    return session != 0 && Serial.isPlugged() && now - started < kSessionMs &&
+    return session != 0 && tud_cdc_connected() && now - started < kSessionMs &&
         now - sliceReceived < 2000;
 }
 
@@ -135,7 +136,7 @@ bool beginEmbeddedUsb() {
 }
 
 void pollEmbeddedUsb() {
-    if (!Serial.isPlugged()) {
+    if (!tud_cdc_connected()) {
         if (session != 0) endSession();
         greeted = false;
         reader.reset();
