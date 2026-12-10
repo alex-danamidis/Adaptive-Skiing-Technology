@@ -66,6 +66,7 @@ bool HapticLink::open(const std::string& port, [[maybe_unused]] bool nonblocking
     dcb.fInX = FALSE;
     dcb.fOutxCtsFlow = FALSE;
     dcb.fOutxDsrFlow = FALSE;
+    if (streaming) dcb.fDtrControl = DTR_CONTROL_ENABLE;
     if (!SetCommState(h, &dcb)) {
         reportFailure("set serial settings for");
         CloseHandle(h);
