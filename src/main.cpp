@@ -224,14 +224,6 @@ pair<Key, bool> listenSession(MicrophoneCapture& capture, vector<int16_t>& sampl
         expired = now() - started >= kListeningLimit;
         return key == Key::None && !expired;
     };
-    const auto captureHealthy = [&] {
-        const auto health = capture.health();
-        if (health != CaptureReadStatus::Ready) {
-            error = captureReadError(health);
-            return false;
-        }
-        return true;
-    };
     if (key == Key::None) {
         cout << "Listening (limit " << kListeningLimit.count() << " s). Space stops. Q exits.\n" << flush;
     }
@@ -251,14 +243,16 @@ pair<Key, bool> listenSession(MicrophoneCapture& capture, vector<int16_t>& sampl
             break;
         }
         lastDelivery = now();
-        if (!pollActive()) {
-            break;
-        }
 
         filter.process(samples.data(), samples.size());
         const auto result = classifySlice(samples.data(), samples.size());
         // Input, time, and capture health may have changed during the blocking SDK call.
-        if (!pollActive() || !captureHealthy()) {
+        if (!pollActive()) {
+            break;
+        }
+        const auto health = capture.health();
+        if (health != CaptureReadStatus::Ready) {
+            error = captureReadError(health);
             break;
         }
         if (result.status == AudioInferenceStatus::Error) {
@@ -269,10 +263,6 @@ pair<Key, bool> listenSession(MicrophoneCapture& capture, vector<int16_t>& sampl
         if (result.status == AudioInferenceStatus::Prediction) {
             const auto command = liveCommandEvent(selectPrediction(result, scores), previous, verbose);
             if (command != Command::INVALID) {
-                // Verbose output can block. Recheck session state before dispatch.
-                if (!pollActive() || !captureHealthy()) {
-                    break;
-                }
                 const auto sendResult = send(command);
                 if (sendResult == HapticLink::SendResult::Failed) {
                     error = "Serial dispatch failed.";

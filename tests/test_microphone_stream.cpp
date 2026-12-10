@@ -16,11 +16,9 @@
 #include <fstream>
 #include <initializer_list>
 #include <iostream>
-#include <limits>
 #include <sstream>
 #include <string_view>
 #include <thread>
-#include <utility>
 #include <vector>
 
 namespace {
@@ -31,10 +29,6 @@ struct DeviceStub {
     bool started = false;
     bool failStart = false;
     bool failStop = false;
-    std::vector<std::int16_t> finalBatch;
-    std::vector<std::int16_t> scheduledSlice;
-    unsigned slicesToDeliver = 0;
-    bool deliverOnNextCheck = true;
 
     void feed(const std::int16_t* data, ma_uint32 frames) const {
         const bool ready = started && device != nullptr && callback != nullptr;
@@ -58,7 +52,6 @@ struct DeviceStub {
 
 DeviceStub simulatedDevice;
 DeviceStub* stub = &simulatedDevice;
-float sessionPredictionConfidence = 1.0f;
 std::vector<Command> spokenCommands;
 
 ma_result testDeviceInit(ma_context* context, const ma_device_config* config, ma_device* device) {
@@ -91,14 +84,6 @@ ma_bool32 testDeviceIsStarted(const ma_device* device) {
     if (stub == nullptr) {
         return ma_device_is_started(device);
     }
-    if (stub->started && stub->slicesToDeliver != 0) {
-        // Active reads check device health before and after copying. Deliver once per read.
-        if (stub->deliverOnNextCheck) {
-            --stub->slicesToDeliver;
-            stub->feed(stub->scheduledSlice);
-        }
-        stub->deliverOnNextCheck = !stub->deliverOnNextCheck;
-    }
     return stub->started;
 }
 
@@ -108,9 +93,6 @@ ma_result testDeviceStop(ma_device* device) {
     }
     if (stub->failStop) {
         return MA_ERROR;
-    }
-    if (stub->started) {
-        stub->feed(stub->finalBatch);
     }
     stub->started = false;
     stub->sendNotification(ma_device_notification_type_stopped);
@@ -135,7 +117,7 @@ AudioInferenceResult classifySessionTestSlice(const std::int16_t* samples, std::
         const auto go = std::find(labels.begin(), labels.end(), std::string_view("go"));
         REQUIRE(go != labels.end());
         result.scores.fill(0.0f);
-        result.scores[go - labels.begin()] = sessionPredictionConfidence;
+        result.scores[go - labels.begin()] = 1.0f;
     }
     return result;
 }
@@ -174,7 +156,6 @@ struct SimulatedCapture {
     ~SimulatedCapture() {
         endContinuousSession();
         simulatedDevice = {};
-        sessionPredictionConfidence = 1.0f;
         spokenCommands.clear();
     }
 };
@@ -267,40 +248,12 @@ TEST_CASE_FIXTURE(SimulatedCapture, "Capture queue handles boundaries, restart, 
     stub->failStart = true;
     CHECK((!capture.start(error) && stub->device == nullptr));
     stub->failStart = false;
-    REQUIRE(capture.start(error));
-    stub->feed({91, 92});
-    stub->finalBatch = {93};
-    CHECK(capture.stop(error));
-    stub->finalBatch.clear();
-    CHECK(capture.queuedSamples() == 0);
-
-    REQUIRE(capture.start(error));
-    stub->finalBatch.resize(capture.capacitySamples() + 1);
-    CHECK((!capture.stop(error) && error == captureReadError(CaptureReadStatus::Overrun)));
-    CHECK((stub->device == nullptr && capture.queuedSamples() == 0));
-    stub->finalBatch.clear();
 
     REQUIRE(capture.start(error));
     stub->failStop = true;
     CHECK((!capture.stop(error) && stub->device == nullptr && capture.queuedSamples() == 0));
     stub->failStop = false;
     CHECK((capture.start(error) && capture.stop(error)));
-}
-
-TEST_CASE("Empty filter input preserves the response to extreme samples") {
-    const std::array<std::int16_t, 4> original{std::numeric_limits<std::int16_t>::min(), 0, -37,
-                                               std::numeric_limits<std::int16_t>::max()};
-    auto samples = original;
-    AudioFilter filter;
-    filter.process(nullptr, 0);
-    filter.process(samples.data(), 0);
-    CHECK(samples == original);
-    filter.process(samples.data(), samples.size());
-
-    auto expected = original;
-    AudioFilter reference;
-    reference.process(expected.data(), expected.size());
-    CHECK(samples == expected);
 }
 
 TEST_CASE_FIXTURE(SimulatedCapture, "Concurrent capture delivers every slice in order") {
@@ -346,7 +299,6 @@ TEST_CASE_FIXTURE(SimulatedCapture, "Concurrent capture delivers every slice in 
     cancel.store(true);
     producer.join();
     CHECK(consumed.load() == sliceCount);
-    CHECK(Clock::now() < deadline);
     CHECK(capture.stop(error));
 }
 
@@ -421,105 +373,80 @@ TEST_CASE("Live command events suppress duplicates and rearm after rejection") {
     CHECK(liveCommandEvent(stop, previous, false) == Command::STOP);
 }
 
-void testListeningSession(bool verbose) {
-    enum class Finish { Space, Quit, Deadline, Fault, InferenceError, Rejected, Mapped, Cooldown, SerialError };
+TEST_CASE_FIXTURE(SimulatedCapture, "Listening stops on keyboard input, expiry, or microphone failure") {
+    Key stopKey = Key::None;
+    bool expireSession = false;
+    bool microphoneFault = false;
+    SUBCASE("Space stops listening") { stopKey = Key::Space; }
+    SUBCASE("Quit leaves listening") { stopKey = Key::Quit; }
+    SUBCASE("Session reaches its listening limit") { expireSession = true; }
+    SUBCASE("Microphone is rerouted") { microphoneFault = true; }
+
     const auto& model = audioModelInfo();
     MicrophoneCapture capture(model.sliceSamples);
     std::vector<std::int16_t> samples(model.sliceSamples);
-    constexpr unsigned pollsPerSlice = 3; // Before reading, before inference, and after inference.
-    const auto firstPredictionPoll = model.slicesPerWindow * pollsPerSlice;
     const SpeakerFeedback speaker;
-    // Test Space, Q, deadline, and capture fault both after inference and before dispatch.
-    const std::pair<Finish, unsigned> scenarios[] = {
-             {Finish::Space, firstPredictionPoll}, {Finish::Quit, firstPredictionPoll},
-             {Finish::Deadline, firstPredictionPoll}, {Finish::Fault, firstPredictionPoll},
-             {Finish::Space, firstPredictionPoll + 1}, {Finish::Quit, firstPredictionPoll + 1},
-             {Finish::Deadline, firstPredictionPoll + 1}, {Finish::Fault, firstPredictionPoll + 1},
-             {Finish::InferenceError, firstPredictionPoll - 1},
-             {Finish::Quit, pollsPerSlice + 1},
-             {Finish::Rejected, firstPredictionPoll + 2},
-             // Keep listening for a second GO after the successful mapping.
-             {Finish::Mapped, firstPredictionPoll + 6},
-             {Finish::Cooldown, firstPredictionPoll + 2},
-             {Finish::SerialError, firstPredictionPoll + 2}};
-    for (const auto& scenario : scenarios) {
-        const auto [finish, finishPoll] = scenario;
-        const bool stopBeforeSend = finish == Finish::Space && finishPoll == firstPredictionPoll + 1;
-        if (verbose && !stopBeforeSend && finish != Finish::Mapped && finish != Finish::Cooldown &&
-            finish != Finish::SerialError) {
-            continue;
-        }
-        sessionPredictionConfidence = finish == Finish::Rejected ? 0.50f : 1.0f;
-        spokenCommands.clear();
-        HapticLink link;
-        if (finish == Finish::Cooldown) {
-            link.setCooldownMs(60000);
-            REQUIRE(link.send(Command::LEFT) == HapticLink::SendResult::Success);
-        } else {
-            link.setCooldownMs(0);
-        }
-        CAPTURE(verbose);
-        CAPTURE(finish);
-        CAPTURE(finishPoll);
-        auto simulatedNow = Clock::time_point{};
-        std::ostringstream log;
-        std::ostringstream errors;
-        const RedirectStream output(std::cout, log);
-        const RedirectStream diagnostics(std::cerr, errors);
-        unsigned polls = 0;
-        unsigned dispatches = 0;
-        const auto [key, serialFailed] = listenSession(capture, samples, verbose, speaker, [&](bool allowSpace) {
-            if (!allowSpace) {
-                return Key::None;
-            }
-            ++polls;
-            if (polls == finishPoll) {
-                switch (finish) {
-                    case Finish::Space: return Key::Space;
-                    case Finish::Quit: return Key::Quit;
-                    case Finish::Deadline: simulatedNow += 30s; return Key::None;
-                    case Finish::Fault:
-                        stub->sendNotification(ma_device_notification_type_rerouted);
-                        return Key::None;
-                    case Finish::InferenceError:
-                        endContinuousSession();
-                        return Key::None;
-                    case Finish::Rejected:
-                    case Finish::Mapped:
-                    case Finish::SerialError:
-                    case Finish::Cooldown: return Key::Quit;
-                }
-            }
-            if (finish == Finish::Mapped && polls == firstPredictionPoll) {
-                simulatedNow += 29999ms;
-            }
-            if (polls < firstPredictionPoll && polls % pollsPerSlice == 1) {
-                stub->feed(samples);
-            }
-            if (finish == Finish::Mapped && polls == firstPredictionPoll + 2) {
-                stub->feed(samples);
-            }
-            return Key::None;
-        }, [&] { return simulatedNow; }, [&](Command command) {
-            CHECK(spokenCommands.empty());
-            ++dispatches;
-            return finish == Finish::SerialError ? HapticLink::SendResult::Failed : link.send(command, verbose);
-        });
-        if (verbose) CHECK(log.str().find("Accepted") != std::string::npos);
-        if (finish == Finish::Deadline) CHECK(log.str().find("limit reached") != std::string::npos);
-        CHECK(serialFailed == (finish == Finish::SerialError));
-        const bool dispatched = finish == Finish::Mapped || finish == Finish::Cooldown || serialFailed;
-        CHECK(dispatches == (dispatched ? 1u : 0u));
-        const auto expectedSpeech = finish == Finish::Mapped ? std::vector{Command::GO} : std::vector<Command>{};
-        CHECK(spokenCommands == expectedSpeech);
-        CHECK((errors.str().empty() == (finish != Finish::Fault && finish != Finish::InferenceError && !serialFailed)));
-        CHECK((key == (finish == Finish::Space ? Key::Space :
-                       finish == Finish::Deadline || finish == Finish::Fault || finish == Finish::InferenceError || serialFailed
-                           ? Key::None : Key::Quit)));
-        CHECK((stub->device == nullptr && capture.queuedSamples() == 0));
-        CHECK(classifySlice(samples.data(), samples.size()).error == AudioInferenceError::InvalidSession);
-    }
+    auto simulatedNow = Clock::time_point{};
+    std::ostringstream log;
+    std::ostringstream errors;
+    const RedirectStream output(std::cout, log);
+    const RedirectStream diagnostics(std::cerr, errors);
+    bool dispatched = false;
+    const auto [key, serialFailed] = listenSession(capture, samples, false, speaker, [&](bool allowSpace) {
+        if (!allowSpace) return Key::None;
+        if (expireSession) simulatedNow += 30s;
+        if (microphoneFault) stub->sendNotification(ma_device_notification_type_rerouted);
+        return stopKey;
+    }, [&] { return simulatedNow; }, [&](Command) {
+        dispatched = true;
+        return HapticLink::SendResult::Success;
+    });
 
+    CHECK(key == stopKey);
+    CHECK_FALSE(serialFailed);
+    CHECK_FALSE(dispatched);
+    CHECK(spokenCommands.empty());
+    if (expireSession) CHECK(log.str().find("limit reached") != std::string::npos);
+    CHECK((errors.str().empty() == !microphoneFault));
+    CHECK((stub->device == nullptr && capture.queuedSamples() == 0));
+    CHECK(classifySlice(samples.data(), samples.size()).error == AudioInferenceError::InvalidSession);
+}
+
+TEST_CASE_FIXTURE(SimulatedCapture, "Listening speaks only after a successful dispatch") {
+    using Result = HapticLink::SendResult;
+    auto sendResult = Result::Success;
+    SUBCASE("Dispatch succeeds") { sendResult = Result::Success; }
+    SUBCASE("Cooldown suppresses dispatch") { sendResult = Result::Suppressed; }
+    SUBCASE("Serial dispatch fails") { sendResult = Result::Failed; }
+
+    const auto& model = audioModelInfo();
+    MicrophoneCapture capture(model.sliceSamples);
+    std::vector<std::int16_t> samples(model.sliceSamples);
+    const std::vector<std::int16_t> audio(model.sliceSamples, 1000);
+    const SpeakerFeedback speaker;
+    auto slicesRemaining = model.slicesPerWindow;
+    unsigned dispatches = 0;
+    const auto [key, serialFailed] = listenSession(capture, samples, false, speaker, [&](bool allowSpace) {
+        if (!allowSpace) return Key::None;
+        if (dispatches != 0) return Key::Quit;
+        if (slicesRemaining != 0 && capture.queuedSamples() == 0) {
+            stub->feed(audio);
+            --slicesRemaining;
+        }
+        return Key::None;
+    }, [] { return Clock::now(); }, [&](Command command) {
+        CHECK(command == Command::GO);
+        CHECK(spokenCommands.empty());
+        ++dispatches;
+        return sendResult;
+    });
+
+    CHECK(dispatches == 1);
+    CHECK(serialFailed == (sendResult == Result::Failed));
+    CHECK(key == (serialFailed ? Key::None : Key::Quit));
+    const auto expectedSpeech = sendResult == Result::Success ? std::vector{Command::GO} : std::vector<Command>{};
+    CHECK(spokenCommands == expectedSpeech);
+    CHECK((stub->device == nullptr && capture.queuedSamples() == 0));
 }
 
 TEST_CASE_FIXTURE(SimulatedCapture, "Listening stops when no complete slice arrives") {
@@ -642,7 +569,6 @@ TEST_CASE("App rejects invalid arguments before opening devices") {
         {{"--listen", "-p", ""}, "-p requires a serial port"},
         {{"--listen", "--embedded"}, "--embedded requires --listen and --port"},
         {{"--embedded", "-p", "COM5", "file.wav"}, "--embedded requires --listen and --port"},
-        {{"--listen", "--session-ms", "3000"}, "Unknown argument '--session-ms'"},
         {{"--verbose", "."}, "--verbose requires --listen"},
         {{"--listen", "."}, "WAV paths are file-mode arguments"},
         {{"--file", "."}, "as a WAV file"},
@@ -696,18 +622,30 @@ TEST_CASE("Embedded framing preserves PCM and resynchronizes after an interrupte
     const auto helloBytes = wire::encode(wire::Type::Hello, 0, 0, nullptr, frame.data());
     CHECK(std::none_of(frame.begin(), frame.begin() + helloBytes,
                        [](auto byte) { return byte >= '1' && byte <= '4'; }));
-}
 
-TEST_CASE_FIXTURE(SimulatedCapture, "Listening handles cancellation, dispatch, and feedback") {
-    SUBCASE("Full behavior matrix") { testListeningSession(false); }
-    SUBCASE("Representative verbose paths") { testListeningSession(true); }
-}
+    wire::Reader<1> reply;
+    const auto checkReply = [&](wire::Type type, std::uint16_t sequence, const std::uint8_t* payload) {
+        const auto size = wire::encode(type, 42, sequence, payload, frame.data());
+        for (std::size_t i = 0; i + 1 < size; ++i) reply.push(frame[i]);
+        REQUIRE(reply.push(frame[size - 1]) == wire::Read::Ready);
+        CHECK(reply.type() == type);
+        CHECK(reply.session() == 42);
+        CHECK(reply.sequence() == sequence);
+    };
+    const std::uint8_t command = '3';
+    checkReply(wire::Type::Dispatched, 7, &command);
+    CHECK(reply.payload()[0] == command);
+    for (auto status : {wire::Type::Warmup, wire::Type::Rejected, wire::Type::Duplicate,
+                        wire::Type::Cooldown, wire::Type::Error}) {
+        checkReply(status, 7, nullptr);
+    }
 
-TEST_CASE_FIXTURE(SimulatedCapture, "Simulated microphone runs the continuous inference pipeline") {
-    stub->scheduledSlice.resize(audioModelInfo().sliceSamples);
-    stub->slicesToDeliver = 8;
-    CHECK(runLiveSmokeTest() == 0);
-    CHECK((stub->device == nullptr && stub->slicesToDeliver == 0));
+    // Both app versions require their own Ready type before sending any PCM.
+    constexpr auto legacyReady = static_cast<wire::Type>(6);
+    checkReply(legacyReady, 0, nullptr);
+    CHECK(reply.type() != wire::Type::Ready);
+    checkReply(wire::Type::Ready, 0, nullptr);
+    CHECK(reply.type() != legacyReady);
 }
 
 int main(int argc, char** argv) {

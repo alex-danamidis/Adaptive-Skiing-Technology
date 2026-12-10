@@ -14,7 +14,6 @@ namespace {
 using namespace embedded;
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
-constexpr auto kAuthorizationMargin = 40ms;
 
 class UsbSession {
 public:
@@ -169,34 +168,18 @@ std::pair<Key, bool> listenEmbeddedSession(Keyboard& keyboard, MicrophoneCapture
                                    << " (" << elapsedMs() << " ms)\n";
             continue;
         }
-        const auto command = usb.reply.type() == Type::Candidate
+        const auto command = usb.reply.type() == Type::Dispatched
             ? commandFromByte(usb.reply.payload()[0]) : Command::INVALID;
         if (command == Command::INVALID) {
-            communicationFailure("Instructor inference failed or returned an invalid reply.");
+            communicationFailure("Instructor reported a slice error or returned an invalid reply.");
             break;
         }
-        if (capture.queuedSamples() >= samples.size()) {
-            error = "Audio transfer fell behind capture before dispatch.";
-            break;
-        }
-        // Leave room for the USB write and scheduled repeat before either deadline.
-        const auto authorizeBy = std::min(deadline, sessionDeadline) - kAuthorizationMargin;
-        if (!usb.send(Type::Permit, session, sequence, nullptr, authorizeBy, active)) {
-            if (Clock::now() < authorizeBy) communicationFailure("Instructor authorization write failed.");
-            else if (active()) error = "Too little time left to authorize instructor dispatch.";
-            break;
-        }
-        if (!usb.receive(session, sequence, deadline, active) || usb.reply.type() != Type::Dispatched ||
-            commandFromByte(usb.reply.payload()[0]) != command) {
-            communicationFailure("Instructor did not confirm local dispatch.");
-            break;
-        }
-        if (active()) speaker.speakCommand(command);
+        speaker.speakCommand(command);
         std::cout << "[embedded] local ESP-NOW dispatch '" << commandToByte(command)
                   << "' (" << elapsedMs() << " ms)\n" << std::flush;
     }
 
-    // Delimit the end even after an interrupted slice. A failed write leaves the board's lease to expire.
+    // Delimit the end even after an interrupted slice. If the write fails, the board times out.
     usb.send(Type::End, session, sequence, nullptr, Clock::now() + 25ms, [] { return true; });
     std::string stopError;
     const bool stopped = capture.stop(stopError);

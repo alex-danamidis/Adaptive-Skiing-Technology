@@ -52,7 +52,6 @@ struct Keyboard::Impl {
     bool handlerInstalled_ = false;
 #else
     static constexpr auto kSpaceQuietPeriod = 600ms;
-    enum class Escape { None, Prefix, Sequence };
 
     termios original_{};
     bool terminalChanged_ = false;
@@ -60,8 +59,6 @@ struct Keyboard::Impl {
     struct sigaction previousTerminate_{};
     bool interruptInstalled_ = false;
     bool terminateInstalled_ = false;
-    Clock::time_point escapeDeadline_{};
-    Escape escape_ = Escape::None;
 #endif
 };
 
@@ -188,22 +185,9 @@ Key Keyboard::Impl::read(bool allowSpace) {
             return key;
         }
         const auto now = Clock::now();
-        if (now >= escapeDeadline_) {
-            escape_ = Escape::None;
-        }
         for (int i = 0; i < count; ++i) {
-            const auto byte = static_cast<unsigned char>(bytes[i]);
-            // Ignore terminal key sequences, including F2 on terminals that send ESC O Q.
-            if (escape_ == Escape::Prefix) {
-                escape_ = byte == '[' || byte == 'O' ? Escape::Sequence : Escape::None;
-            } else if (escape_ == Escape::Sequence) {
-                if (byte >= 0x40 && byte <= 0x7e) {
-                    escape_ = Escape::None;
-                }
-            } else if (byte == 0x1b) {
-                escape_ = Escape::Prefix;
-                escapeDeadline_ = now + 50ms;
-            } else if (byte == 'q' || byte == 'Q') {
+            const char byte = bytes[i];
+            if (byte == 'q' || byte == 'Q') {
                 return Key::Quit;
             } else if (byte == ' ') {
                 // A TTY reports bytes without key-up events. Every repeat extends the quiet period.
